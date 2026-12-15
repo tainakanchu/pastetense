@@ -41,6 +41,8 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
 keyring = { version = "3", features = ["apple-native"] }
+# Non-activating NSPanel for the popup (shows over fullscreen apps, keeps the target app active).
+tauri-nspanel = "2.1.1"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }

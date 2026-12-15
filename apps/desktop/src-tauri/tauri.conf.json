@@ -15,15 +15,15 @@
       {
         "label": "panel",
         "title": "clipkeep",
-        "width": 440,
-        "height": 560,
+        "width": 480,
+        "height": 600,
         "resizable": false,
         "decorations": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
         "visibleOnAllWorkspaces": true,
-        "shadow": true,
+        "shadow": false,
         "transparent": true
       }
     ],

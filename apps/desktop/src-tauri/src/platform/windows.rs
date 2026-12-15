@@ -85,6 +85,30 @@ pub fn restore_app(hwnd: i64) {
     let _ = unsafe { SetForegroundWindow(hwnd) };
 }
 
+/// Waits until `hwnd` is the foreground window, retrying `SetForegroundWindow`
+/// once half-way. Returns false if it never came to the front within `timeout`.
+pub fn wait_foreground(hwnd: i64, timeout: std::time::Duration) -> bool {
+    let start = std::time::Instant::now();
+    let target = HWND(hwnd as isize as *mut c_void);
+    let mut retried = false;
+    loop {
+        // SAFETY: no preconditions.
+        if unsafe { GetForegroundWindow() } == target {
+            return true;
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= timeout {
+            return false;
+        }
+        if !retried && elapsed >= timeout / 2 {
+            retried = true;
+            // SAFETY: a stale HWND just makes the call fail.
+            let _ = unsafe { SetForegroundWindow(target) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 pub fn accessibility_trusted(_prompt: bool) -> bool {
     true
 }

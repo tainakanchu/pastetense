@@ -14,6 +14,13 @@
   --core: #ff2d95;
 
   --radius-panel: 12px;
+  /* The native window has no shadow (it would be rectangular, and would show
+     inside holes). The panel draws its own inside this transparent margin;
+     the window is 480x600 = panel 440x560 + margins (tauri.conf.json). */
+  --win-pad-top: 12px;
+  --win-pad-x: 20px;
+  --win-pad-bottom: 28px;
+  --panel-shadow: 0 8px 20px rgba(0, 0, 0, 0.2), 0 1px 3px rgba(0, 0, 0, 0.12);
   --radius-row: 7px;
   --row-h: 36px;
 
@@ -61,6 +68,7 @@
 @media (prefers-color-scheme: dark) {
   :root {
     --surface: rgb(30, 30, 33);
+    --panel-shadow: 0 8px 20px rgba(0, 0, 0, 0.45), 0 1px 3px rgba(0, 0, 0, 0.35);
     --text: #ededf0;
     --text-2: #b4b4bc;
     --text-3: #9a9aa3;
@@ -108,6 +116,10 @@ button { font: inherit; color: inherit; }
 
 /* ── Panel shell ─────────────────────────────────────────────────────────── */
 
+html:not(.hx) #root {
+  padding: var(--win-pad-top) var(--win-pad-x) var(--win-pad-bottom);
+}
+
 .panel {
   position: relative;
   display: flex;
@@ -116,6 +128,8 @@ button { font: inherit; color: inherit; }
   border-radius: var(--radius-panel);
   overflow: hidden;
   isolation: isolate;
+  /* Outer shadows are never painted inside the border box, so holes stay clean. */
+  box-shadow: var(--panel-shadow);
 }
 /* Hairline ring drawn on top; holes are inset, so it never crosses a cut. */
 .panel::after {

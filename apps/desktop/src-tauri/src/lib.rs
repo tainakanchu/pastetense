@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod panel;
+mod placement;
 mod platform;
 mod settings;
 mod state;
@@ -14,11 +15,14 @@ use tauri_plugin_global_shortcut::ShortcutState;
 use crate::state::AppState;
 
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         // Must be the first plugin: a second launch just opens the panel of the running instance.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             panel::show(app, "list");
-        }))
+        }));
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(tauri_nspanel::init());
+    builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
@@ -51,6 +55,7 @@ pub fn run() {
                 .restart(&sync::SyncConfig::from_settings(&settings));
 
             let handle = app.handle();
+            panel::init(handle);
             if let Err(e) = settings::register_hotkey(handle, &settings.hotkey, None) {
                 eprintln!("clipkeep: {e}");
             }
@@ -63,12 +68,10 @@ pub fn run() {
                 return;
             }
             match event {
-                WindowEvent::Focused(false) => {
-                    let _ = window.hide();
-                }
+                WindowEvent::Focused(false) => panel::hide(window.app_handle()),
                 WindowEvent::CloseRequested { api, .. } => {
                     api.prevent_close();
-                    let _ = window.hide();
+                    panel::hide(window.app_handle());
                 }
                 _ => {}
             }

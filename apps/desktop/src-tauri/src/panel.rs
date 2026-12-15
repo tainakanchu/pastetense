@@ -1,20 +1,44 @@
 //! Showing / hiding / positioning the popup panel and the paste flow.
+//!
+//! On macOS the panel window is converted to a non-activating `NSPanel`
+//! (see [`macos`]): it floats over fullscreen apps, takes keyboard focus without
+//! activating clipkeep, and so the app the user was typing into stays active.
+//! If that conversion fails at runtime, the regular window path is used
+//! (activate clipkeep on show, re-activate the previous app before pasting).
 
 use std::sync::mpsc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 use crate::platform;
 use crate::state::{lock, AppState};
 
 pub const LABEL: &str = "panel";
 pub const PANEL_SHOWN: &str = "panel-shown";
-/// Time for the target app to regain focus before sending the paste keystroke.
-const PASTE_DELAY: Duration = Duration::from_millis(100);
+/// Fallback path: time for the re-activated app to take focus before Cmd/Ctrl+V.
+#[cfg_attr(windows, allow(dead_code))]
+const RESTORE_DELAY: Duration = Duration::from_millis(100);
+/// Non-activating panel: the target app never lost activation; only give the
+/// window server a moment to hand key status back after the panel orders out.
+#[cfg(target_os = "macos")]
+const PANEL_PASTE_DELAY: Duration = Duration::from_millis(40);
+/// Windows: how long to wait for the remembered window to be foreground again.
+#[cfg(windows)]
+const FOREGROUND_TIMEOUT: Duration = Duration::from_millis(300);
 
 fn window(app: &AppHandle) -> Option<WebviewWindow> {
     app.get_webview_window(LABEL)
+}
+
+/// One-time window setup, called from `setup` (main thread).
+pub fn init(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if let Some(win) = window(app) {
+        macos::convert(&win);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
 }
 
 /// Shows the panel near the mouse cursor. `view` is "list" or "settings".
@@ -22,14 +46,24 @@ pub fn show(app: &AppHandle, view: &str) {
     let Some(win) = window(app) else { return };
     if !win.is_visible().unwrap_or(false) {
         *lock(&app.state::<AppState>().prev_app) = platform::frontmost_app();
-        position_near_cursor(app, &win);
+        crate::placement::position_near_cursor(app, &win);
     }
-    let _ = win.show();
-    let _ = win.set_focus();
+    #[cfg(target_os = "macos")]
+    let shown = macos::show(app);
+    #[cfg(not(target_os = "macos"))]
+    let shown = false;
+    if !shown {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
     let _ = app.emit_to(LABEL, PANEL_SHOWN, view);
 }
 
 pub fn hide(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if macos::hide(app) {
+        return;
+    }
     if let Some(win) = window(app) {
         let _ = win.hide();
     }
@@ -38,34 +72,11 @@ pub fn hide(app: &AppHandle) {
 pub fn toggle(app: &AppHandle) {
     match window(app) {
         Some(win) if win.is_visible().unwrap_or(false) && win.is_focused().unwrap_or(false) => {
-            let _ = win.hide();
+            hide(app);
         }
         Some(_) => show(app, "list"),
         None => {}
     }
-}
-
-fn position_near_cursor(app: &AppHandle, win: &WebviewWindow) {
-    let Ok(cursor) = app.cursor_position() else {
-        return;
-    };
-    let Ok(size) = win.outer_size() else { return };
-    let monitor = app
-        .monitor_from_point(cursor.x, cursor.y)
-        .ok()
-        .flatten()
-        .or_else(|| app.primary_monitor().ok().flatten());
-
-    let (w, h) = (size.width as i32, size.height as i32);
-    let (mut x, mut y) = (cursor.x as i32, cursor.y as i32);
-    if let Some(m) = monitor {
-        let area = m.work_area();
-        let (ax, ay) = (area.position.x, area.position.y);
-        let (aw, ah) = (area.size.width as i32, area.size.height as i32);
-        x = x.clamp(ax, (ax + aw - w).max(ax));
-        y = y.clamp(ay, (ay + ah - h).max(ay));
-    }
-    let _ = win.set_position(PhysicalPosition::new(x, y));
 }
 
 /// Runs `f` on the main thread and waits for its result.
@@ -81,10 +92,24 @@ fn on_main<T: Send + 'static>(
     rx.recv_timeout(Duration::from_secs(3)).ok()
 }
 
-/// Hides the panel, re-activates the previous app and (optionally) sends Cmd/Ctrl+V.
+/// Hides the panel, returns focus to the previous app and (optionally) sends Cmd/Ctrl+V.
 /// Blocking: call from a worker thread.
 pub fn hide_restore_and_paste(app: &AppHandle, send_keys: bool) -> Result<bool, String> {
     let prev = lock(&app.state::<AppState>().prev_app).take();
+
+    #[cfg(target_os = "macos")]
+    if macos::is_panel() {
+        // The previous app is still the active app: just give key status back.
+        let handle = app.clone();
+        on_main(app, move || hide(&handle));
+        if !send_keys {
+            return Ok(false);
+        }
+        std::thread::sleep(PANEL_PASTE_DELAY);
+        on_main(app, send_paste_shortcut).unwrap_or_else(|| Err("timeout".into()))?;
+        return Ok(true);
+    }
+
     let handle = app.clone();
     on_main(app, move || {
         hide(&handle);
@@ -95,7 +120,20 @@ pub fn hide_restore_and_paste(app: &AppHandle, send_keys: bool) -> Result<bool, 
     if !send_keys {
         return Ok(false);
     }
-    std::thread::sleep(PASTE_DELAY);
+
+    #[cfg(windows)]
+    {
+        // Paste only once the remembered window is really in front, so the
+        // keystroke cannot land somewhere else.
+        if let Some(prev) = prev {
+            if !platform::wait_foreground(prev, FOREGROUND_TIMEOUT) {
+                return Err("貼り付け先のウィンドウに戻れませんでした".into());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    std::thread::sleep(RESTORE_DELAY);
+
     // Key events go through the main thread: on macOS, keyboard-layout lookups require it.
     on_main(app, send_paste_shortcut).unwrap_or_else(|| Err("timeout".into()))?;
     Ok(true)
@@ -125,4 +163,96 @@ fn send_paste_shortcut() -> Result<(), String> {
         .key(modifier, Direction::Release)
         .map_err(|e| e.to_string())?;
     clicked
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    //! Non-activating NSPanel via `tauri-nspanel`.
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use tauri::{AppHandle, WebviewWindow};
+    use tauri_nspanel::{
+        tauri_panel, CollectionBehavior, ManagerExt, PanelLevel, StyleMask, WebviewWindowExt,
+    };
+
+    use super::LABEL;
+
+    tauri_panel! {
+        panel!(ClipkeepPanel {
+            config: {
+                // Must become key so the webview receives keyboard input,
+                // without becoming main or activating the app.
+                can_become_key_window: true,
+                can_become_main_window: false,
+                is_floating_panel: true
+            }
+        })
+    }
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_panel() -> bool {
+        ACTIVE.load(Ordering::Acquire)
+    }
+
+    /// Converts the panel window in place. Leaves the regular window untouched on failure.
+    pub fn convert(win: &WebviewWindow) {
+        let panel = match win.to_panel::<ClipkeepPanel<tauri::Wry>>() {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("clipkeep: NSPanel conversion failed, using a regular window: {e}");
+                return;
+            }
+        };
+        if let Err(e) = panel.add_style_mask(StyleMask::empty().nonactivating_panel().value()) {
+            eprintln!("clipkeep: non-activating style rejected, using a regular window: {e}");
+            // Undo the class change so tao keeps managing a plain NSWindow.
+            let _ = panel.to_window();
+            return;
+        }
+        panel.set_collection_behavior(
+            CollectionBehavior::new()
+                .can_join_all_spaces()
+                .full_screen_auxiliary()
+                .ignores_cycle()
+                .value(),
+        );
+        // Above the menu bar and floating windows (status level).
+        panel.set_level(PanelLevel::MainMenu.value() + 1);
+        panel.set_floating_panel(true);
+        panel.set_hides_on_deactivate(false);
+        panel.set_works_when_modal(true);
+        // The rounded shape and shadow are drawn by CSS inside a transparent margin.
+        panel.set_has_shadow(false);
+        panel.set_opaque(false);
+        ACTIVE.store(true, Ordering::Release);
+    }
+
+    /// Orders the panel front and makes it key without activating the app.
+    pub fn show(app: &AppHandle) -> bool {
+        if !is_panel() {
+            return false;
+        }
+        match app.get_webview_panel(LABEL) {
+            Ok(panel) => {
+                panel.show_and_make_key();
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    pub fn hide(app: &AppHandle) -> bool {
+        if !is_panel() {
+            return false;
+        }
+        match app.get_webview_panel(LABEL) {
+            Ok(panel) => {
+                panel.hide();
+                true
+            }
+            Err(_) => false,
+        }
+    }
 }

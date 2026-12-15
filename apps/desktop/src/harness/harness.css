@@ -97,14 +97,12 @@ html.hx {
 
 /* The "window": same size as the Tauri panel window. */
 .hx-window {
+  /* Same geometry as the real transparent window: panel + shadow margin. */
   position: absolute;
-  left: 250px;
-  top: 112px;
-  width: 440px;
-  height: 560px;
-  border-radius: var(--radius-panel);
-  /* Outer box-shadows are never painted inside the border box, so holes stay clean
-     (stands in for the native window shadow). */
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  left: 230px;
+  top: 100px;
+  width: 480px;
+  height: 600px;
+  padding: var(--win-pad-top) var(--win-pad-x) var(--win-pad-bottom);
 }
-.hx-window-fill { inset: 0; width: auto; height: auto; box-shadow: none; border-radius: 0; }
+.hx-window-fill { inset: 0; width: auto; height: auto; padding: 0; }
