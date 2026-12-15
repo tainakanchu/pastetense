@@ -1,33 +1,84 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { api, events, type Item, type PanelView, type PasteMode } from "./lib/api";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { api, events, type Entry, type Item, type PanelView, type PasteMode } from "./lib/api";
+import { clampSelection, entryKey, isItem, stepSelection, visibleEntries } from "./lib/entries";
 import { isMac } from "./lib/format";
 import { ItemRow } from "./ItemRow";
+import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
+import { ClipboardIcon, GearIcon, NoResultIcon, PinIcon, SearchIcon, ShieldIcon } from "./icons";
 
 const LIMIT = 200;
 const MOD = isMac ? "⌘" : "Ctrl+";
+const LIST_ID = "cliplist";
+const FRESH_MS = 400;
+/** How long the core colour floods the surface. */
+const FLOOD_MS = 320;
+/** Never flash more often than this (photosensitivity). */
+const FLOOD_COOLDOWN_MS = 2000;
 
-export function App() {
-  const [view, setView] = useState<PanelView>("list");
-  const [query, setQuery] = useState("");
-  const [items, setItems] = useState<Item[]>([]);
+const reducedMotion = () =>
+  typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/** 120ms fade when the panel (re)appears; nothing under reduced motion. */
+function fadeIn(el: HTMLElement | null) {
+  if (!el || reducedMotion() || typeof el.animate !== "function") return;
+  el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 120, easing: "ease-out" });
+}
+
+interface AppProps {
+  initialView?: PanelView;
+  initialQuery?: string;
+}
+
+export function App({ initialView = "list", initialQuery = "" }: AppProps) {
+  const [view, setView] = useState<PanelView>(initialView);
+  const [query, setQuery] = useState(initialQuery);
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [axTrusted, setAxTrusted] = useState(true);
+  const [now, setNow] = useState(() => Date.now());
+  const [width, setWidth] = useState(0);
+  const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
+  const [flooding, setFlooding] = useState(false);
+  const lastFloodRef = useRef(0);
+  /** When the panel was last shown; concealed holes newer than this flood on the next open. */
+  const lastShownRef = useRef(Date.now());
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLUListElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const queryRef = useRef(query);
   queryRef.current = query;
 
-  const refresh = useCallback(async (q: string = queryRef.current) => {
+  const visible = useMemo(() => visibleEntries(entries, query), [entries, query]);
+
+  const refresh = useCallback(async (q: string = queryRef.current): Promise<Entry[]> => {
     try {
       const next = await api.listItems(q, LIMIT);
-      setItems(next);
-      setSelected((s) => Math.min(s, Math.max(0, next.length - 1)));
+      setEntries(next);
+      setNow(Date.now());
+      setLoaded(true);
+      return next;
     } catch (e) {
       setNotice(String(e));
+      return [];
     }
   }, []);
+
+  /** One abrupt flash of the core colour. Rate-limited; never under reduced motion. */
+  const flood = useCallback(() => {
+    const t = Date.now();
+    if (reducedMotion() || t - lastFloodRef.current < FLOOD_COOLDOWN_MS) return;
+    lastFloodRef.current = t;
+    setFlooding(true);
+    setTimeout(() => setFlooding(false), FLOOD_MS);
+  }, []);
+
+  // Keep the selection on a selectable row whenever the list changes.
+  useEffect(() => {
+    setSelected((s) => clampSelection(visible, s));
+  }, [visible]);
 
   // Re-query when the search text changes.
   useEffect(() => {
@@ -39,19 +90,59 @@ export function App() {
   useEffect(() => {
     const unsubs = [
       events.onHistoryChanged(() => void refresh()),
+      events.onHoleAdded((hole) => {
+        // Only an open (focused) panel sees the punch; otherwise the next open floods.
+        if (!document.hasFocus()) return void refresh();
+        lastShownRef.current = Date.now();
+        flood();
+        setFresh((prev) => new Set(prev).add(hole.id));
+        setTimeout(() => {
+          setFresh((prev) => {
+            const next = new Set(prev);
+            next.delete(hole.id);
+            return next;
+          });
+        }, FRESH_MS);
+        void refresh();
+      }),
       events.onPanelShown((v) => {
         setView(v);
         setQuery("");
         setSelected(0);
         setNotice(null);
-        void refresh("");
+        setFresh(new Set());
+        const since = lastShownRef.current;
+        lastShownRef.current = Date.now();
+        void refresh("").then((list) => {
+          if (list.some((e) => e.kind === "hole" && e.reason === "concealed" && e.at > since)) flood();
+        });
         void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
+        fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
       }),
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
     return () => unsubs.forEach((p) => void p.then((un) => un()));
-  }, [refresh]);
+  }, [refresh, flood]);
+
+  // Relative times stay roughly current while the panel is open.
+  useEffect(() => {
+    const t = setInterval(() => setNow(Date.now()), 30_000);
+    return () => clearInterval(t);
+  }, []);
+
+  useEffect(() => fadeIn(panelRef.current), []);
+
+  // Hole masks are drawn in pixels, so track the list's content width.
+  useLayoutEffect(() => {
+    const el = listRef.current;
+    if (!el) return;
+    const measure = () => setWidth(el.clientWidth);
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [view]);
 
   // Keep the selected row visible.
   useEffect(() => {
@@ -68,6 +159,16 @@ export function App() {
     }
   }, []);
 
+  // Shortcut digits 1–9 go to items only; holes are never numbered.
+  const ordinals = useMemo(() => {
+    const map = new Map<number, number>();
+    let n = 0;
+    visible.forEach((e, i) => {
+      if (isItem(e) && n < 9) map.set(i, ++n);
+    });
+    return map;
+  }, [visible]);
+
   const onKeyDown = useCallback(
     async (e: KeyboardEvent) => {
       if (e.isComposing) return; // IME conversion in progress
@@ -78,37 +179,41 @@ export function App() {
       }
       if (view !== "list") return;
       const mod = isMac ? e.metaKey : e.ctrlKey;
-      const current = items[selected];
+      const current = visible[selected];
+      const currentItem = isItem(current) ? current : undefined;
       if (e.key === "ArrowDown") {
         e.preventDefault();
-        setSelected((s) => Math.min(s + 1, items.length - 1));
+        setSelected((s) => stepSelection(visible, s, 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setSelected((s) => Math.max(s - 1, 0));
+        setSelected((s) => stepSelection(visible, s, -1));
       } else if (e.key === "Enter") {
         e.preventDefault();
-        await paste(current, e.shiftKey ? "copy" : "paste");
+        await paste(currentItem, e.shiftKey ? "copy" : "paste");
       } else if (mod && e.key.toLowerCase() === "p") {
         e.preventDefault();
-        if (current) {
-          await api.togglePin(current.id);
+        if (currentItem) {
+          await api.togglePin(currentItem.id);
           await refresh();
         }
       } else if (mod && e.key === "Backspace") {
         e.preventDefault();
-        if (current) {
-          await api.deleteItem(current.id);
+        if (currentItem) {
+          await api.deleteItem(currentItem.id);
           await refresh();
         }
       } else if (mod && /^[1-9]$/.test(e.key)) {
         e.preventDefault();
-        await paste(items[Number(e.key) - 1], "paste");
+        const n = Number(e.key);
+        const index = [...ordinals].find(([, o]) => o === n)?.[0];
+        const target = index === undefined ? undefined : visible[index];
+        await paste(isItem(target) ? target : undefined, "paste");
       } else if (mod && e.key === ",") {
         e.preventDefault();
         setView("settings");
       }
     },
-    [items, selected, view, paste, refresh],
+    [visible, selected, view, paste, refresh, ordinals],
   );
 
   useEffect(() => {
@@ -117,53 +222,148 @@ export function App() {
     return () => window.removeEventListener("keydown", handler);
   }, [onKeyDown]);
 
+  const onHover = useCallback((i: number) => setSelected(i), []);
+  const onActivate = useCallback((item: Item, shift: boolean) => void paste(item, shift ? "copy" : "paste"), [paste]);
+
   if (view === "settings") {
-    return <SettingsView onBack={() => setView("list")} onCleared={() => void refresh()} />;
+    return (
+      <SettingsView
+        onBack={() => {
+          setView("list");
+          requestAnimationFrame(() => inputRef.current?.focus());
+        }}
+        onCleared={() => void refresh()}
+      />
+    );
   }
 
-  const firstUnpinned = items.findIndex((i) => !i.pinned);
-  const hasPinned = items.length > 0 && items[0]?.pinned === true;
+  const hasPinned = isItem(visible[0]) && visible[0].pinned;
+  const firstUnpinned = visible.findIndex((e) => !(isItem(e) && e.pinned));
+  const active = visible[selected];
+  const activeId = isItem(active) ? `opt-${entryKey(active)}` : undefined;
+  const searching = query.trim() !== "";
 
   return (
-    <div className="panel">
+    <div className={flooding ? "panel flooding" : "panel"} ref={panelRef}>
       <div className="search">
+        <span className="search-icon">
+          <SearchIcon />
+        </span>
         <input
           ref={inputRef}
           autoFocus
           type="text"
-          placeholder="検索…"
+          role="combobox"
+          aria-label="履歴を検索"
+          aria-expanded="true"
+          aria-controls={LIST_ID}
+          aria-autocomplete="list"
+          aria-activedescendant={activeId}
+          placeholder="検索"
           value={query}
           spellCheck={false}
+          autoComplete="off"
           onChange={(e) => setQuery(e.target.value)}
         />
-        <button className="icon" title={`設定 (${MOD},)`} onClick={() => setView("settings")}>
-          ⚙
+        <button className="icon-button" aria-label="設定" title={`設定 (${MOD},)`} onClick={() => setView("settings")}>
+          <GearIcon />
         </button>
       </div>
+
       {!axTrusted && (
-        <div className="banner">
-          自動ペーストにはアクセシビリティ権限が必要です（現在はコピーのみ）。
-          <button onClick={() => void api.accessibilityTrusted(true).then(setAxTrusted)}>許可する</button>
+        <div className="banner" role="status">
+          <span className="banner-icon">
+            <ShieldIcon />
+          </span>
+          <span className="banner-text">
+            自動ペーストにはアクセシビリティ権限が必要です。<span className="banner-sub">いまはコピーのみ行います。</span>
+          </span>
+          <button className="pill" onClick={() => void api.accessibilityTrusted(true).then(setAxTrusted)}>
+            許可する
+          </button>
         </div>
       )}
-      {notice && <div className="notice">{notice}</div>}
-      <ul className="list" ref={listRef}>
-        {items.length === 0 && <li className="empty">{query ? "一致する項目はありません" : "履歴はまだありません"}</li>}
-        {items.map((item, i) => (
-          <ItemRow
-            key={item.id}
-            item={item}
-            index={i}
-            selected={i === selected}
-            sectionLabel={hasPinned && i === 0 ? "ピン留め" : hasPinned && i === firstUnpinned ? "履歴" : null}
-            shortcut={i < 9 ? `${MOD}${i + 1}` : null}
-            onHover={() => setSelected(i)}
-            onClick={(shift) => void paste(item, shift ? "copy" : "paste")}
-          />
-        ))}
+      {notice && (
+        <div className="notice" role="status">
+          {notice}
+        </div>
+      )}
+
+      <ul className="list" id={LIST_ID} role="listbox" aria-label="クリップボード履歴" ref={listRef}>
+        {visible.map((entry, i) => {
+          const key = entryKey(entry);
+          const section =
+            hasPinned && i === 0 ? (
+              <li className="section" role="presentation">
+                <PinIcon size={11} />
+                ピン留め
+              </li>
+            ) : hasPinned && i === firstUnpinned ? (
+              <li className="section" role="presentation">
+                履歴
+              </li>
+            ) : null;
+          return (
+            <Fragment key={key}>
+              {section}
+              {isItem(entry) ? (
+                <ItemRow
+                  item={entry}
+                  index={i}
+                  domId={`opt-${key}`}
+                  selected={i === selected}
+                  ordinal={ordinals.get(i) ?? null}
+                  query={query}
+                  now={now}
+                  onHover={onHover}
+                  onActivate={onActivate}
+                />
+              ) : (
+                <HoleRow hole={entry} domId={`opt-${key}`} width={width} now={now} fresh={fresh.has(entry.id)} />
+              )}
+            </Fragment>
+          );
+        })}
+        {loaded && visible.length === 0 && (
+          <li className="empty" role="presentation">
+            {searching ? (
+              <>
+                <span className="empty-icon">
+                  <NoResultIcon />
+                </span>
+                <span className="empty-title">一致する項目はありません</span>
+                <span className="empty-sub">「{query.trim()}」を含むコピーは見つかりませんでした</span>
+              </>
+            ) : (
+              <>
+                <span className="empty-icon">
+                  <ClipboardIcon />
+                </span>
+                <span className="empty-title">まだ何もコピーしていません</span>
+                <span className="empty-sub">テキストをコピーすると、ここに残ります</span>
+              </>
+            )}
+          </li>
+        )}
+        <li className="list-fill" role="presentation" aria-hidden />
       </ul>
-      <div className="footer">
-        ↵ 貼り付け · ⇧↵ コピー · {MOD}P ピン · {MOD}⌫ 削除 · Esc 閉じる
+
+      <div className="footer" aria-hidden>
+        <span>
+          <kbd>↵</kbd>貼り付け
+        </span>
+        <span>
+          <kbd>⇧↵</kbd>コピー
+        </span>
+        <span>
+          <kbd>{MOD}P</kbd>ピン
+        </span>
+        <span>
+          <kbd>{MOD}⌫</kbd>削除
+        </span>
+        <span>
+          <kbd>esc</kbd>閉じる
+        </span>
       </div>
     </div>
   );

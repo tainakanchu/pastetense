@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api, type Settings, type UpdateInfo } from "./lib/api";
+import { ChevronLeftIcon } from "./icons";
 
 interface Props {
   onBack: () => void;
@@ -14,6 +15,7 @@ export function SettingsView({ onBack, onCleared }: Props) {
   const [busy, setBusy] = useState(false);
   // Two-step confirm: native confirm() dialogs would blur (and thus hide) the panel.
   const [confirmClear, setConfirmClear] = useState(false);
+  const backRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     void api.getSettings().then((s) => {
@@ -22,7 +24,10 @@ export function SettingsView({ onBack, onCleared }: Props) {
     });
   }, []);
 
-  if (!settings) return <div className="panel settings">読み込み中…</div>;
+  const loaded = settings !== null;
+  useEffect(() => {
+    if (loaded) backRef.current?.focus();
+  }, [loaded]);
 
   const save = async (next: Settings) => {
     try {
@@ -49,88 +54,147 @@ export function SettingsView({ onBack, onCleared }: Props) {
   return (
     <div className="panel settings">
       <div className="settings-header">
-        <button onClick={onBack}>← 戻る</button>
-        <strong>設定</strong>
+        <button ref={backRef} className="back" onClick={onBack} aria-label="履歴に戻る">
+          <ChevronLeftIcon />
+          <span>戻る</span>
+        </button>
+        <h1>設定</h1>
+        <span className="settings-header-spacer" />
       </div>
 
-      <label>
-        ショートカット
-        <span className="row-inline">
-          <input value={hotkey} onChange={(e) => setHotkey(e.target.value)} placeholder="CmdOrCtrl+Shift+V" />
-          <button disabled={hotkey === settings.hotkey} onClick={() => void save({ ...settings, hotkey })}>
-            適用
-          </button>
-        </span>
-      </label>
+      {!settings ? (
+        <div className="settings-body settings-loading">読み込み中…</div>
+      ) : (
+        <div className="settings-body">
+          <section className="group" aria-label="基本">
+            <div className="field">
+              <label htmlFor="hotkey">ショートカット</label>
+              <span className="field-control">
+                <input
+                  id="hotkey"
+                  className="text-input mono"
+                  value={hotkey}
+                  spellCheck={false}
+                  onChange={(e) => setHotkey(e.target.value)}
+                  placeholder="CmdOrCtrl+Shift+V"
+                />
+                <button
+                  className="button"
+                  disabled={hotkey === settings.hotkey}
+                  onClick={() => void save({ ...settings, hotkey })}
+                >
+                  適用
+                </button>
+              </span>
+            </div>
+            <div className="field">
+              <label htmlFor="max-items">
+                最大件数
+                <span className="field-hint">ピン留めは除く</span>
+              </label>
+              <span className="field-control">
+                <input
+                  id="max-items"
+                  className="text-input number"
+                  type="number"
+                  min={10}
+                  max={100000}
+                  value={settings.maxItems}
+                  onChange={(e) => setSettings({ ...settings, maxItems: Number(e.target.value) })}
+                  onBlur={() => void save(settings)}
+                />
+              </span>
+            </div>
+          </section>
 
-      <label>
-        最大件数（ピン留めは除く）
-        <input
-          type="number"
-          min={10}
-          max={100000}
-          value={settings.maxItems}
-          onChange={(e) => setSettings({ ...settings, maxItems: Number(e.target.value) })}
-          onBlur={() => void save(settings)}
-        />
-      </label>
+          <section className="group" aria-label="動作">
+            <label className="field toggle">
+              <span>ログイン時に起動</span>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={settings.launchAtLogin}
+                onChange={(e) => void save({ ...settings, launchAtLogin: e.target.checked })}
+              />
+            </label>
+            <label className="field toggle">
+              <span>
+                記録を一時停止
+                <span className="field-hint">停止中のコピーは何も残しません</span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={settings.paused}
+                onChange={(e) => void save({ ...settings, paused: e.target.checked })}
+              />
+            </label>
+          </section>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.launchAtLogin}
-          onChange={(e) => void save({ ...settings, launchAtLogin: e.target.checked })}
-        />
-        ログイン時に起動
-      </label>
+          <section className="group" aria-label="メンテナンス">
+            <div className="field">
+              <span>
+                アップデート
+                {update && <span className="field-hint">v{update.version} が利用可能です</span>}
+              </span>
+              <span className="field-control">
+                {update ? (
+                  <button className="button primary" disabled={busy} onClick={() => void run(() => api.installUpdate())}>
+                    インストールして再起動
+                  </button>
+                ) : (
+                  <button
+                    className="button"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        const info = await api.checkUpdate();
+                        setUpdate(info);
+                        setMessage(info ? `v${info.version} が利用可能です` : "最新版です");
+                      })
+                    }
+                  >
+                    確認する
+                  </button>
+                )}
+              </span>
+            </div>
+            <div className="field">
+              <span>
+                履歴を消去
+                <span className="field-hint">ピン留めした項目は残ります</span>
+              </span>
+              <span className="field-control">
+                <button
+                  className={confirmClear ? "button danger confirm" : "button danger"}
+                  disabled={busy}
+                  onBlur={() => setConfirmClear(false)}
+                  onClick={() =>
+                    void run(async () => {
+                      if (!confirmClear) {
+                        setConfirmClear(true);
+                        return;
+                      }
+                      setConfirmClear(false);
+                      const n = await api.clearUnpinned();
+                      setMessage(`${n} 件削除しました`);
+                      onCleared();
+                    })
+                  }
+                >
+                  {confirmClear ? "もう一度押して消去" : "消去…"}
+                </button>
+              </span>
+            </div>
+          </section>
 
-      <label className="check">
-        <input
-          type="checkbox"
-          checked={settings.paused}
-          onChange={(e) => void save({ ...settings, paused: e.target.checked })}
-        />
-        記録を一時停止
-      </label>
-
-      <div className="actions">
-        <button
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              if (!confirmClear) {
-                setConfirmClear(true);
-                return;
-              }
-              setConfirmClear(false);
-              const n = await api.clearUnpinned();
-              setMessage(`${n} 件削除しました`);
-              onCleared();
-            })
-          }
-        >
-          {confirmClear ? "本当に消去する（もう一度クリック）" : "履歴を消去（ピン留め以外）"}
-        </button>
-        <button
-          disabled={busy}
-          onClick={() =>
-            void run(async () => {
-              const info = await api.checkUpdate();
-              setUpdate(info);
-              setMessage(info ? `v${info.version} が利用可能です` : "最新版です");
-            })
-          }
-        >
-          アップデートを確認
-        </button>
-        {update && (
-          <button disabled={busy} onClick={() => void run(() => api.installUpdate())}>
-            v{update.version} をインストールして再起動
-          </button>
-        )}
-      </div>
-
-      {message && <div className="notice">{message}</div>}
+          <p className="settings-message" role="status">
+            {message ?? ""}
+          </p>
+        </div>
+      )}
     </div>
   );
 }
