@@ -17,11 +17,12 @@
   --radius-row: 7px;
   --row-h: 36px;
 
-  /* Semi-opaque solid surface (no vibrancy: holes must cut through). */
-  --surface: rgba(247, 247, 249, 0.992);
+  /* Fully opaque surface (no vibrancy, no alpha): only holes are see-through.
+     Any alpha here lets text behind the window ghost through. */
+  --surface: rgb(247, 247, 249);
   --text: #1c1c1e;
   --text-2: #4f4f57;
-  --text-3: #66666e; /* ≥ 4.5:1 on the surface over any backdrop */
+  --text-3: #66666e; /* ≥ 4.5:1 on the surface */
   --hairline: rgba(0, 0, 0, 0.08);
   --ring: rgba(0, 0, 0, 0.14);
   --accent: #0a60e0;
@@ -59,7 +60,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --surface: rgba(30, 30, 33, 0.99);
+    --surface: rgb(30, 30, 33);
     --text: #ededf0;
     --text-2: #b4b4bc;
     --text-3: #9a9aa3;
