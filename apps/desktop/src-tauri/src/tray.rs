@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager};
@@ -32,9 +34,39 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
             "quit" => app.exit(0),
             _ => {}
         });
+    #[cfg(target_os = "macos")]
+    {
+        // Monochrome template glyph: macOS recolours it for light/dark menu bars.
+        builder = builder.icon_templated(Image::from_bytes(TEMPLATE_2X)?);
+    }
+    #[cfg(not(target_os = "macos"))]
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }
-    builder.build(app)?;
+    let tray = builder.build(app)?;
+    #[cfg(target_os = "macos")]
+    set_retina_template(&tray);
+    #[cfg(not(target_os = "macos"))]
+    let _ = tray;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+const TEMPLATE_2X: &[u8] = include_bytes!("../icons/tray-template@2x.png");
+
+/// Tauri hands tray images over at 1 px per point, so the 32 px glyph would be
+/// drawn at 22 pt (the bar's cap). Re-set it as 2 px per point: 16 pt, sharp on Retina.
+#[cfg(target_os = "macos")]
+fn set_retina_template(tray: &tauri::tray::TrayIcon) {
+    let Ok(img) = Image::from_bytes(TEMPLATE_2X) else {
+        return;
+    };
+    let (rgba, w, h) = (img.rgba().to_vec(), img.width(), img.height());
+    let result = tray.with_inner_tray_icon(move |inner| {
+        let icon = tray_icon::Icon::from_rgba_with_scale(rgba, w, h, 2.0).ok()?;
+        inner.set_icon_templated(Some(icon)).ok()
+    });
+    if !matches!(result, Ok(Some(()))) {
+        eprintln!("clipkeep: could not set the @2x tray template; keeping the 1x one");
+    }
 }

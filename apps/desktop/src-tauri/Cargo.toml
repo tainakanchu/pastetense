@@ -15,7 +15,7 @@ crate-type = ["rlib"]
 tauri-build = { version = "2.8", features = [] }
 
 [dependencies]
-tauri = { version = "2.13", features = ["tray-icon", "macos-private-api"] }
+tauri = { version = "2.13", features = ["tray-icon", "macos-private-api", "image-png"] }
 tauri-plugin-global-shortcut = "2.4"
 tauri-plugin-autostart = "2.7"
 tauri-plugin-updater = "2.14"
@@ -43,6 +43,8 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 keyring = { version = "3", features = ["apple-native"] }
 # Non-activating NSPanel for the popup (shows over fullscreen apps, keeps the target app active).
 tauri-nspanel = "2.1.1"
+# Same version Tauri uses; only to hand the tray a @2x template image.
+tray-icon = { version = "0.27", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
