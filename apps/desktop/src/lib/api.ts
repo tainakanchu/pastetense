@@ -15,7 +15,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  * A *hole* is a clipboard copy that was deliberately NOT recorded. Holes come
  * from a `skipped_events` table that stores ONLY `(id, at, reason)` — never the
  * content, a hash, its length or the source app. Prune them together with
- * history (same retention).
+ * history (same retention; at most 100, and once history is full none older
+ * than the oldest unpinned item). "Clear history" clears them too. Holes are
+ * local only: they are never sent through sync.
  *
  *  - "concealed": the copy carried a "do not record" marker
  *                 (macOS org.nspasteboard.ConcealedType / TransientType /

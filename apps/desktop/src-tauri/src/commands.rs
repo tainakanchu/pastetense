@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 
-use crate::db::{self, Item, Settings};
+use crate::db::{self, Entry, Settings};
 use crate::state::AppState;
 use crate::sync::{self, store as sync_store, SyncStatus};
 use crate::watcher::{now_ms, HISTORY_CHANGED};
@@ -52,8 +52,8 @@ pub async fn list_items(
     state: State<'_, AppState>,
     query: String,
     limit: u32,
-) -> CmdResult<Vec<Item>> {
-    db::list(&state.db(), &query, limit).map_err(err)
+) -> CmdResult<Vec<Entry>> {
+    db::list_entries(&state.db(), &query, limit).map_err(err)
 }
 
 #[tauri::command]

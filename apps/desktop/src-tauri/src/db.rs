@@ -25,6 +25,57 @@ pub struct Item {
     pub char_count: i64,
 }
 
+/// Why a clipboard copy was deliberately not recorded (see `lib/api.ts`).
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HoleReason {
+    /// The source app marked the copy as concealed / transient / auto-generated.
+    Concealed,
+    /// Text larger than `MAX_TEXT_BYTES`.
+    TooLarge,
+    /// Whitespace-only text.
+    Blank,
+}
+
+impl HoleReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Concealed => "concealed",
+            Self::TooLarge => "too_large",
+            Self::Blank => "blank",
+        }
+    }
+
+    fn parse(s: &str) -> Option<Self> {
+        match s {
+            "concealed" => Some(Self::Concealed),
+            "too_large" => Some(Self::TooLarge),
+            "blank" => Some(Self::Blank),
+            _ => None,
+        }
+    }
+}
+
+/// A copy that was not recorded. Carries no content, hash or length: only when and why.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Hole {
+    pub id: String,
+    pub at: i64,
+    pub reason: HoleReason,
+}
+
+/// One row of the history list: `{"kind": "item", ...}` or `{"kind": "hole", ...}`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Entry {
+    Item(Item),
+    Hole(Hole),
+}
+
+/// At most this many holes are kept (they are also cut with history retention).
+pub const MAX_HOLES: u32 = 100;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
@@ -85,6 +136,15 @@ CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF content ON items BEGIN
     INSERT INTO items_fts(rowid, content) VALUES (new.id, new.content);
 END;
 
+-- Copies deliberately not recorded ("holes"). Local only, never synced.
+-- Stores ONLY when and why: never the content, a hash, its length or the source app.
+CREATE TABLE IF NOT EXISTS skipped_events (
+    id     TEXT    PRIMARY KEY,
+    at     INTEGER NOT NULL,
+    reason TEXT    NOT NULL
+);
+CREATE INDEX IF NOT EXISTS skipped_events_at ON skipped_events(at DESC);
+
 CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -143,14 +203,108 @@ pub fn save(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> 
     Ok(Saved::Inserted(conn.last_insert_rowid()))
 }
 
-/// Delete unpinned items beyond `max` (most recently used are kept). Returns deleted count.
+/// Delete unpinned items beyond `max` (most recently used are kept), then prune
+/// holes with the same retention. Returns the number of deleted items.
 pub fn prune(conn: &Connection, max: u32) -> rusqlite::Result<usize> {
-    conn.execute(
+    let n = conn.execute(
         "DELETE FROM items WHERE pinned = 0 AND id NOT IN (
              SELECT id FROM items WHERE pinned = 0 ORDER BY last_used_at DESC, id DESC LIMIT ?1
          )",
         params![max],
-    )
+    )?;
+    prune_holes(conn, max)?;
+    Ok(n)
+}
+
+/// Record a hole. The id is random so it says nothing about the copy either.
+pub fn record_hole(conn: &Connection, reason: HoleReason, at: i64) -> rusqlite::Result<Hole> {
+    let mut raw = [0u8; 8];
+    getrandom::fill(&mut raw).map_err(|e| {
+        rusqlite::Error::ToSqlConversionFailure(Box::new(std::io::Error::other(e.to_string())))
+    })?;
+    let hole = Hole {
+        id: hex::encode(raw),
+        at,
+        reason,
+    };
+    conn.execute(
+        "INSERT INTO skipped_events (id, at, reason) VALUES (?1, ?2, ?3)",
+        params![hole.id, hole.at, reason.as_str()],
+    )?;
+    Ok(hole)
+}
+
+/// Keep at most `MAX_HOLES` holes, and once history is full (`max_items` unpinned
+/// items) drop holes older than the oldest unpinned item: holes never outlive
+/// the history around them.
+pub fn prune_holes(conn: &Connection, max_items: u32) -> rusqlite::Result<usize> {
+    let mut n = conn.execute(
+        "DELETE FROM skipped_events WHERE id NOT IN (
+             SELECT id FROM skipped_events ORDER BY at DESC, id DESC LIMIT ?1
+         )",
+        [MAX_HOLES],
+    )?;
+    let (count, oldest): (i64, Option<i64>) = conn.query_row(
+        "SELECT COUNT(*), MIN(last_used_at) FROM items WHERE pinned = 0",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    if let Some(oldest) = oldest.filter(|_| count >= i64::from(max_items)) {
+        n += conn.execute("DELETE FROM skipped_events WHERE at < ?1", [oldest])?;
+    }
+    Ok(n)
+}
+
+fn holes(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<Hole>> {
+    let mut stmt = conn
+        .prepare("SELECT id, at, reason FROM skipped_events ORDER BY at DESC, id DESC LIMIT ?1")?;
+    let rows = stmt.query_map([limit.min(10_000)], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, at, reason) = row?;
+        if let Some(reason) = HoleReason::parse(&reason) {
+            out.push(Hole { id, at, reason });
+        }
+    }
+    Ok(out)
+}
+
+/// The history list as the UI shows it.
+///
+/// - empty query: pinned items first, then unpinned items and holes merged
+///   newest first (`last_used_at` / `at`); `limit` caps the total.
+/// - otherwise: matching items only (holes are never search results).
+pub fn list_entries(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<Entry>> {
+    let items = list(conn, query, limit)?;
+    if !query.trim().is_empty() {
+        return Ok(items.into_iter().map(Entry::Item).collect());
+    }
+    let limit = limit.min(10_000) as usize;
+    let split = items.iter().take_while(|i| i.pinned).count();
+    let mut items = items.into_iter();
+    let mut out: Vec<Entry> = items.by_ref().take(split).map(Entry::Item).collect();
+    let mut rest = items.peekable();
+    let mut holes = holes(conn, limit as u32)?.into_iter().peekable();
+    while out.len() < limit {
+        let take_hole = match (rest.peek(), holes.peek()) {
+            (Some(i), Some(h)) => h.at > i.last_used_at,
+            (None, Some(_)) => true,
+            (Some(_), None) => false,
+            (None, None) => break,
+        };
+        out.push(if take_hole {
+            Entry::Hole(holes.next().expect("peeked"))
+        } else {
+            Entry::Item(rest.next().expect("peeked"))
+        });
+    }
+    Ok(out)
 }
 
 fn escape_like(term: &str) -> String {
@@ -240,8 +394,11 @@ pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Clear history: unpinned items and all holes. Returns the number of deleted items.
 pub fn clear_unpinned(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute("DELETE FROM items WHERE pinned = 0", [])
+    let n = conn.execute("DELETE FROM items WHERE pinned = 0", [])?;
+    conn.execute("DELETE FROM skipped_events", [])?;
+    Ok(n)
 }
 
 pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
@@ -428,6 +585,146 @@ mod tests {
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
+    }
+
+    fn kinds(entries: &[Entry]) -> Vec<String> {
+        entries
+            .iter()
+            .map(|e| match e {
+                Entry::Item(i) => format!("i:{}", i.preview),
+                Entry::Hole(h) => format!("h:{}", h.reason.as_str()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn holes_store_only_time_and_reason() {
+        let c = open_in_memory().unwrap();
+        let cols: Vec<String> = c
+            .prepare("SELECT name FROM pragma_table_info('skipped_events') ORDER BY cid")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(cols, ["id", "at", "reason"]);
+
+        for (i, reason) in [
+            HoleReason::Concealed,
+            HoleReason::TooLarge,
+            HoleReason::Blank,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let h = record_hole(&c, reason, 10 + i as i64).unwrap();
+            assert_eq!(h.reason, reason);
+            assert_eq!(h.id.len(), 16);
+        }
+        let stored: Vec<(i64, String)> = c
+            .prepare("SELECT at, reason FROM skipped_events ORDER BY at")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(
+            stored,
+            [
+                (10, "concealed".to_string()),
+                (11, "too_large".to_string()),
+                (12, "blank".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_merge_pinned_then_by_time() {
+        let c = open_in_memory().unwrap();
+        let p = id_of(save(&c, "pinned", 1).unwrap());
+        toggle_pin(&c, p).unwrap();
+        save(&c, "a", 10).unwrap();
+        record_hole(&c, HoleReason::Blank, 15).unwrap();
+        save(&c, "b", 20).unwrap();
+        record_hole(&c, HoleReason::Concealed, 30).unwrap();
+        record_hole(&c, HoleReason::TooLarge, 5).unwrap();
+
+        let all = list_entries(&c, "", 100).unwrap();
+        assert_eq!(
+            kinds(&all),
+            [
+                "i:pinned",
+                "h:concealed",
+                "i:b",
+                "h:blank",
+                "i:a",
+                "h:too_large"
+            ]
+        );
+        assert_eq!(
+            kinds(&list_entries(&c, "", 3).unwrap()),
+            ["i:pinned", "h:concealed", "i:b"]
+        );
+        // Searching returns items only.
+        assert_eq!(kinds(&list_entries(&c, "a", 100).unwrap()), ["i:a"]);
+        assert_eq!(
+            kinds(&list_entries(&c, "pinned", 100).unwrap()),
+            ["i:pinned"]
+        );
+    }
+
+    #[test]
+    fn entries_serialize_with_kind_tag() {
+        let hole = Entry::Hole(Hole {
+            id: "x".into(),
+            at: 5,
+            reason: HoleReason::TooLarge,
+        });
+        assert_eq!(
+            serde_json::to_value(&hole).unwrap(),
+            serde_json::json!({"kind": "hole", "id": "x", "at": 5, "reason": "too_large"})
+        );
+        let c = open_in_memory().unwrap();
+        save(&c, "t", 7).unwrap();
+        let v = serde_json::to_value(&list_entries(&c, "", 1).unwrap()[0]).unwrap();
+        assert_eq!(v["kind"], "item");
+        assert_eq!(v["lastUsedAt"], 7);
+    }
+
+    #[test]
+    fn holes_pruned_by_count_and_retention() {
+        let c = open_in_memory().unwrap();
+        for i in 0..(MAX_HOLES as i64 + 20) {
+            record_hole(&c, HoleReason::Blank, 1000 + i).unwrap();
+        }
+        prune_holes(&c, 1000).unwrap();
+        let left = holes(&c, 10_000).unwrap();
+        assert_eq!(left.len(), MAX_HOLES as usize);
+        assert_eq!(left.last().unwrap().at, 1020, "oldest are dropped first");
+
+        // History not full yet: old holes stay.
+        save(&c, "x", 1050).unwrap();
+        save(&c, "y", 1060).unwrap();
+        prune_holes(&c, 3).unwrap();
+        assert_eq!(holes(&c, 10_000).unwrap().len(), MAX_HOLES as usize);
+        // History full: holes older than the oldest unpinned item go with it.
+        save(&c, "z", 1070).unwrap();
+        save(&c, "w", 1080).unwrap();
+        prune(&c, 3).unwrap();
+        let left = holes(&c, 10_000).unwrap();
+        assert!(left.iter().all(|h| h.at >= 1060), "{left:?}");
+        assert_eq!(left.len(), 60);
+    }
+
+    #[test]
+    fn clear_removes_holes_too() {
+        let c = open_in_memory().unwrap();
+        let p = id_of(save(&c, "keep", 1).unwrap());
+        toggle_pin(&c, p).unwrap();
+        save(&c, "drop", 2).unwrap();
+        record_hole(&c, HoleReason::Concealed, 3).unwrap();
+        assert_eq!(clear_unpinned(&c).unwrap(), 1);
+        assert_eq!(kinds(&list_entries(&c, "", 10).unwrap()), ["i:keep"]);
     }
 
     #[test]
