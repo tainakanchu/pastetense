@@ -1,0 +1,14 @@
+node_modules/
+dist/
+target/
+*.log
+.DS_Store
+.vscode/
+.idea/
+# local secrets / keys
+*.p12
+*.key
+*.key.pub
+.env
+.env.*
+apps/desktop/src-tauri/gen/schemas/

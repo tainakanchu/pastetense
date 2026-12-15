@@ -1,0 +1,420 @@
+//! SQLite storage: history items (+ FTS5 trigram index) and key/value settings.
+
+use std::path::Path;
+
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+/// Texts larger than this (in bytes) are not stored.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+/// Number of characters sent to the UI for each row.
+const PREVIEW_CHARS: i64 = 300;
+/// FTS5 trigram needs at least 3 characters per term; shorter terms use LIKE.
+const MIN_FTS_CHARS: usize = 3;
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Item {
+    pub id: i64,
+    pub preview: String,
+    pub created_at: i64,
+    pub last_used_at: i64,
+    pub pinned: bool,
+    pub char_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Settings {
+    pub hotkey: String,
+    pub max_items: u32,
+    pub paused: bool,
+    pub launch_at_login: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            hotkey: "CmdOrCtrl+Shift+V".into(),
+            max_items: 1000,
+            paused: false,
+            launch_at_login: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Saved {
+    Inserted(i64),
+    Bumped(i64),
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS items (
+    id           INTEGER PRIMARY KEY,
+    content      TEXT    NOT NULL,
+    hash         INTEGER NOT NULL UNIQUE,
+    created_at   INTEGER NOT NULL,
+    last_used_at INTEGER NOT NULL,
+    pinned       INTEGER NOT NULL DEFAULT 0,
+    char_count   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS items_order ON items(pinned DESC, last_used_at DESC);
+
+-- External-content FTS table: stores only the trigram index, not a second copy of the text.
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    content, content='items', content_rowid='id', tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, content) VALUES (new.id, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, content) VALUES ('delete', old.id, old.content);
+END;
+-- Only re-index when the text itself changes (not on last_used_at / pinned updates).
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF content ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, content) VALUES ('delete', old.id, old.content);
+    INSERT INTO items_fts(rowid, content) VALUES (new.id, new.content);
+END;
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"#;
+
+pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    init(conn)
+}
+
+#[cfg(test)]
+pub fn open_in_memory() -> rusqlite::Result<Connection> {
+    init(Connection::open_in_memory()?)
+}
+
+fn init(conn: Connection) -> rusqlite::Result<Connection> {
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // Keep the page cache small (KiB when negative); the data set is tiny.
+    conn.pragma_update(None, "cache_size", -512)?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    conn.execute_batch(SCHEMA)?;
+    Ok(conn)
+}
+
+/// Stable 64-bit FNV-1a hash (std's hasher is not guaranteed stable across releases).
+pub fn hash_text(text: &str) -> i64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h as i64
+}
+
+/// Store a captured text, or bump `last_used_at` if the same text already exists.
+pub fn save(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> {
+    let hash = hash_text(text);
+    let bumped: Option<i64> = conn
+        .query_row(
+            "UPDATE items SET last_used_at = ?1 WHERE hash = ?2 RETURNING id",
+            params![now, hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(id) = bumped {
+        return Ok(Saved::Bumped(id));
+    }
+    conn.execute(
+        "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
+         VALUES (?1, ?2, ?3, ?3, 0, ?4)",
+        params![text, hash, now, text.chars().count() as i64],
+    )?;
+    Ok(Saved::Inserted(conn.last_insert_rowid()))
+}
+
+/// Delete unpinned items beyond `max` (most recently used are kept). Returns deleted count.
+pub fn prune(conn: &Connection, max: u32) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM items WHERE pinned = 0 AND id NOT IN (
+             SELECT id FROM items WHERE pinned = 0 ORDER BY last_used_at DESC, id DESC LIMIT ?1
+         )",
+        params![max],
+    )
+}
+
+fn escape_like(term: &str) -> String {
+    let mut out = String::with_capacity(term.len() + 2);
+    out.push('%');
+    for c in term.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+/// List items, pinned first, then most recently used. Whitespace-separated terms are ANDed.
+pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<Item>> {
+    let mut fts_terms = Vec::new();
+    let mut like_terms = Vec::new();
+    for term in query.split_whitespace() {
+        if term.chars().count() >= MIN_FTS_CHARS {
+            fts_terms.push(format!("\"{}\"", term.replace('"', "\"\"")));
+        } else {
+            like_terms.push(escape_like(term));
+        }
+    }
+
+    let mut sql = format!(
+        "SELECT items.id, substr(items.content, 1, {PREVIEW_CHARS}), items.created_at,
+                items.last_used_at, items.pinned, items.char_count
+         FROM items"
+    );
+    let mut args: Vec<String> = Vec::new();
+    if fts_terms.is_empty() {
+        sql.push_str(" WHERE 1");
+    } else {
+        sql.push_str(" JOIN items_fts ON items_fts.rowid = items.id WHERE items_fts MATCH ?");
+        args.push(fts_terms.join(" AND "));
+    }
+    for like in like_terms {
+        sql.push_str(" AND items.content LIKE ? ESCAPE '\\'");
+        args.push(like);
+    }
+    sql.push_str(" ORDER BY items.pinned DESC, items.last_used_at DESC, items.id DESC LIMIT ");
+    sql.push_str(&limit.min(10_000).to_string());
+
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+        Ok(Item {
+            id: r.get(0)?,
+            preview: r.get(1)?,
+            created_at: r.get(2)?,
+            last_used_at: r.get(3)?,
+            pinned: r.get(4)?,
+            char_count: r.get(5)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub fn content(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT content FROM items WHERE id = ?1", [id], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+pub fn touch(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE items SET last_used_at = ?1 WHERE id = ?2",
+        params![now, id],
+    )?;
+    Ok(())
+}
+
+/// Toggle pin; returns the new pinned state.
+pub fn toggle_pin(conn: &Connection, id: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "UPDATE items SET pinned = 1 - pinned WHERE id = ?1 RETURNING pinned",
+        [id],
+        |r| r.get(0),
+    )
+}
+
+pub fn delete(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM items WHERE id = ?1", [id])?;
+    Ok(())
+}
+
+pub fn clear_unpinned(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM items WHERE pinned = 0", [])
+}
+
+pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
+    let mut s = Settings::default();
+    let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (k, v) = row?;
+        match k.as_str() {
+            "hotkey" => s.hotkey = v,
+            "max_items" => s.max_items = v.parse().unwrap_or(s.max_items),
+            "paused" => s.paused = v == "1",
+            "launch_at_login" => s.launch_at_login = v == "1",
+            _ => {}
+        }
+    }
+    Ok(s)
+}
+
+pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
+    let flag = |b: bool| if b { "1" } else { "0" }.to_string();
+    let pairs = [
+        ("hotkey", s.hotkey.clone()),
+        ("max_items", s.max_items.to_string()),
+        ("paused", flag(s.paused)),
+        ("launch_at_login", flag(s.launch_at_login)),
+    ];
+    let mut stmt = conn.prepare(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    )?;
+    for (k, v) in pairs {
+        stmt.execute(params![k, v])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ids(items: &[Item]) -> Vec<i64> {
+        items.iter().map(|i| i.id).collect()
+    }
+
+    fn id_of(s: Saved) -> i64 {
+        match s {
+            Saved::Inserted(id) | Saved::Bumped(id) => id,
+        }
+    }
+
+    #[test]
+    fn duplicate_bumps_last_used() {
+        let c = open_in_memory().unwrap();
+        let a = save(&c, "hello", 1).unwrap();
+        assert!(matches!(a, Saved::Inserted(_)));
+        save(&c, "world", 2).unwrap();
+        let again = save(&c, "hello", 3).unwrap();
+        assert_eq!(again, Saved::Bumped(id_of(a)));
+
+        let items = list(&c, "", 100).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].preview, "hello");
+        assert_eq!(items[0].last_used_at, 3);
+        assert_eq!(items[0].created_at, 1);
+    }
+
+    #[test]
+    fn prune_keeps_pinned_and_recent() {
+        let c = open_in_memory().unwrap();
+        let first = id_of(save(&c, "pinned-old", 1).unwrap());
+        assert!(toggle_pin(&c, first).unwrap());
+        for i in 0..10 {
+            save(&c, &format!("item {i}"), 10 + i).unwrap();
+        }
+        let deleted = prune(&c, 3).unwrap();
+        assert_eq!(deleted, 7);
+        let items = list(&c, "", 100).unwrap();
+        let previews: Vec<_> = items.iter().map(|i| i.preview.as_str()).collect();
+        assert_eq!(previews, ["pinned-old", "item 9", "item 8", "item 7"]);
+        // FTS index stays consistent after deletes.
+        assert!(list(&c, "item 2", 100).unwrap().is_empty());
+    }
+
+    #[test]
+    fn clear_unpinned_keeps_pins() {
+        let c = open_in_memory().unwrap();
+        let p = id_of(save(&c, "keep me", 1).unwrap());
+        toggle_pin(&c, p).unwrap();
+        save(&c, "drop me", 2).unwrap();
+        assert_eq!(clear_unpinned(&c).unwrap(), 1);
+        assert_eq!(ids(&list(&c, "", 10).unwrap()), [p]);
+    }
+
+    #[test]
+    fn search_fts_and_japanese() {
+        let c = open_in_memory().unwrap();
+        let a = id_of(save(&c, "The Quick Brown Fox", 1).unwrap());
+        let b = id_of(save(&c, "東京都渋谷区の会議室を予約", 2).unwrap());
+        let d = id_of(save(&c, "大阪の会議メモ", 3).unwrap());
+
+        assert_eq!(
+            ids(&list(&c, "quick", 10).unwrap()),
+            [a],
+            "case-insensitive substring"
+        );
+        assert_eq!(ids(&list(&c, "渋谷区", 10).unwrap()), [b]);
+        assert_eq!(
+            ids(&list(&c, "会議", 10).unwrap()),
+            [d, b],
+            "2-char falls back to LIKE"
+        );
+        assert_eq!(ids(&list(&c, "会議室", 10).unwrap()), [b]);
+        assert_eq!(
+            ids(&list(&c, "大阪 会議", 10).unwrap()),
+            [d],
+            "terms are ANDed"
+        );
+        assert!(list(&c, "zzz", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_short_and_special_chars() {
+        let c = open_in_memory().unwrap();
+        let a = id_of(save(&c, "100% done", 1).unwrap());
+        let b = id_of(save(&c, "a_b", 2).unwrap());
+        save(&c, "abc", 3).unwrap();
+        assert_eq!(
+            ids(&list(&c, "%", 10).unwrap()),
+            [a],
+            "LIKE wildcard is escaped"
+        );
+        assert_eq!(ids(&list(&c, "_", 10).unwrap()), [b]);
+        assert_eq!(
+            ids(&list(&c, "a\"b", 10).unwrap()),
+            Vec::<i64>::new(),
+            "quotes are safe in MATCH"
+        );
+    }
+
+    #[test]
+    fn pinned_sorted_first_and_toggle() {
+        let c = open_in_memory().unwrap();
+        let a = id_of(save(&c, "old", 1).unwrap());
+        let b = id_of(save(&c, "new", 2).unwrap());
+        assert_eq!(ids(&list(&c, "", 10).unwrap()), [b, a]);
+        assert!(toggle_pin(&c, a).unwrap());
+        assert_eq!(ids(&list(&c, "", 10).unwrap()), [a, b]);
+        assert!(!toggle_pin(&c, a).unwrap());
+        assert_eq!(ids(&list(&c, "", 10).unwrap()), [b, a]);
+    }
+
+    #[test]
+    fn content_preview_and_delete() {
+        let c = open_in_memory().unwrap();
+        let long = "あ".repeat(1000);
+        let id = id_of(save(&c, &long, 1).unwrap());
+        let item = &list(&c, "", 1).unwrap()[0];
+        assert_eq!(item.char_count, 1000);
+        assert_eq!(item.preview.chars().count(), PREVIEW_CHARS as usize);
+        assert_eq!(content(&c, id).unwrap().as_deref(), Some(long.as_str()));
+        delete(&c, id).unwrap();
+        assert_eq!(content(&c, id).unwrap(), None);
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let c = open_in_memory().unwrap();
+        assert_eq!(load_settings(&c).unwrap(), Settings::default());
+        let s = Settings {
+            hotkey: "Alt+Space".into(),
+            max_items: 50,
+            paused: true,
+            launch_at_login: true,
+        };
+        save_settings(&c, &s).unwrap();
+        assert_eq!(load_settings(&c).unwrap(), s);
+    }
+
+    #[test]
+    fn hash_is_stable() {
+        assert_eq!(hash_text(""), 0xcbf2_9ce4_8422_2325_u64 as i64);
+        assert_ne!(hash_text("a"), hash_text("b"));
+    }
+}

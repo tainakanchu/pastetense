@@ -1,0 +1,83 @@
+mod commands;
+mod db;
+mod panel;
+mod platform;
+mod settings;
+mod state;
+mod tray;
+mod watcher;
+
+use tauri::{Manager, WindowEvent};
+use tauri_plugin_global_shortcut::ShortcutState;
+
+use crate::state::AppState;
+
+pub fn run() {
+    tauri::Builder::default()
+        // Must be the first plugin: a second launch just opens the panel of the running instance.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            panel::show(app, "list");
+        }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        panel::toggle(app);
+                    }
+                })
+                .build(),
+        )
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .setup(|app| {
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            let conn = db::open(&dir.join("history.sqlite3"))?;
+            let settings = db::load_settings(&conn)?;
+            app.manage(AppState::new(conn, &settings));
+
+            let handle = app.handle();
+            if let Err(e) = settings::register_hotkey(handle, &settings.hotkey, None) {
+                eprintln!("clipkeep: {e}");
+            }
+            tray::create(handle, settings.paused)?;
+            watcher::spawn(handle.clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != panel::LABEL {
+                return;
+            }
+            match event {
+                WindowEvent::Focused(false) => {
+                    let _ = window.hide();
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+                _ => {}
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::list_items,
+            commands::paste_item,
+            commands::toggle_pin,
+            commands::delete_item,
+            commands::clear_unpinned,
+            commands::get_settings,
+            commands::set_settings,
+            commands::hide_panel,
+            commands::accessibility_trusted,
+            commands::check_update,
+            commands::install_update,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running clipkeep");
+}

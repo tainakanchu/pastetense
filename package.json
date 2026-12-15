@@ -1,0 +1,13 @@
+{
+  "name": "clipkeep-workspace",
+  "private": true,
+  "license": "MIT",
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "dev": "pnpm --filter desktop tauri dev",
+    "tauri": "pnpm --filter desktop tauri",
+    "typecheck": "pnpm --filter desktop typecheck",
+    "test": "pnpm --filter desktop test",
+    "build": "pnpm --filter desktop build"
+  }
+}

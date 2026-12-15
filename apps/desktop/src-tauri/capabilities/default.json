@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Panel window: app commands and core event listening only.",
+  "windows": ["panel"],
+  "permissions": ["core:default"]
+}
