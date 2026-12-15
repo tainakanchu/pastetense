@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Settings, type SyncMode, type SyncStatus } from "./lib/api";
-import { syncStatusLine } from "./lib/format";
+import { syncStatusLine, syncStatusTone } from "./lib/format";
 
 interface Props {
   settings: Settings;
@@ -9,12 +9,12 @@ interface Props {
 
 const MODES: { value: SyncMode; label: string }[] = [
   { value: "off", label: "オフ" },
-  { value: "folder", label: "共有フォルダ" },
-  { value: "relay", label: "リレー（即時）" },
+  { value: "folder", label: "フォルダ" },
+  { value: "relay", label: "リレー" },
   { value: "both", label: "両方" },
 ];
 
-/** Minimal sync settings (experimental). */
+/** Sync settings (experimental). Same grouped-row design as the rest of settings. */
 export function SyncSection({ settings, save }: Props) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [passphrase, setPassphrase] = useState("");
@@ -22,6 +22,9 @@ export function SyncSection({ settings, save }: Props) {
   const [relayUrl, setRelayUrl] = useState(settings.syncRelayUrl);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+
+  useEffect(() => setFolder(settings.syncFolder), [settings.syncFolder]);
+  useEffect(() => setRelayUrl(settings.syncRelayUrl), [settings.syncRelayUrl]);
 
   useEffect(() => {
     let alive = true;
@@ -44,7 +47,7 @@ export function SyncSection({ settings, save }: Props) {
     try {
       const fp = await api.syncSetPassphrase(passphrase);
       setPassphrase("");
-      setMessage(`設定しました。グループ ${fp}（他の端末でも同じ表示になるか確認）`);
+      setMessage(`グループ ${fp} を設定しました。他の端末でも同じ表示か確認してください`);
       setStatus(await api.syncStatus());
     } catch (e) {
       setMessage(String(e));
@@ -53,85 +56,135 @@ export function SyncSection({ settings, save }: Props) {
     }
   };
 
-  const showFolder = settings.syncMode === "folder" || settings.syncMode === "both";
-  const showRelay = settings.syncMode === "relay" || settings.syncMode === "both";
+  const mode = settings.syncMode;
+  const showFolder = mode === "folder" || mode === "both";
+  const showRelay = mode === "relay" || mode === "both";
+  const hasKey = Boolean(status?.fingerprint);
+  const tone = syncStatusTone(status);
+  const line = syncStatusLine(status);
 
   return (
-    <fieldset className="sync">
-      <legend>端末間同期（実験的）</legend>
-
-      <label>
-        方式
-        <select
-          value={settings.syncMode}
-          onChange={(e) => void save({ ...settings, syncMode: e.target.value as SyncMode })}
-        >
-          {MODES.map((m) => (
-            <option key={m.value} value={m.value}>
-              {m.label}
-            </option>
-          ))}
-        </select>
-      </label>
-
-      <label>
-        パスフレーズ（全端末で同じものを入力）
-        <span className="row-inline">
-          <input
-            type="password"
-            value={passphrase}
-            autoComplete="off"
-            onChange={(e) => setPassphrase(e.target.value)}
-            placeholder={status?.fingerprint ? "変更する場合のみ入力" : "10 文字以上"}
-          />
-          <button disabled={busy || passphrase.trim().length < 10} onClick={() => void setPass()}>
-            {status?.fingerprint ? "変更" : "設定"}
-          </button>
-        </span>
-      </label>
-      {status?.fingerprint && (
-        <div className="hint">
-          グループ: <code>{status.fingerprint}</code>
-          {status.keyStore === "local" && "（鍵はローカル DB に平文保存）"}
-        </div>
-      )}
-
-      {showFolder && (
-        <label>
-          共有フォルダのパス（Dropbox / iCloud Drive など）
-          <span className="row-inline">
-            <input value={folder} onChange={(e) => setFolder(e.target.value)} placeholder="/Users/me/Dropbox" />
-            <button
-              disabled={folder === settings.syncFolder}
-              onClick={() => void save({ ...settings, syncFolder: folder })}
-            >
-              適用
-            </button>
+    <section className="group-block" aria-labelledby="sync-title">
+      <h2 id="sync-title" className="group-title">
+        端末間同期
+        <span className="tag">実験的</span>
+      </h2>
+      <div className="group">
+        <div className="field">
+          <span id="sync-mode-label">方式</span>
+          <span className="segmented" role="radiogroup" aria-labelledby="sync-mode-label">
+            {MODES.map((m) => (
+              <button
+                key={m.value}
+                type="button"
+                role="radio"
+                aria-checked={mode === m.value}
+                className={mode === m.value ? "segment on" : "segment"}
+                onClick={() => mode !== m.value && void save({ ...settings, syncMode: m.value })}
+              >
+                {m.label}
+              </button>
+            ))}
           </span>
-        </label>
-      )}
+        </div>
 
-      {showRelay && (
-        <label>
-          リレー URL
-          <span className="row-inline">
+        <div className="field">
+          <label htmlFor="sync-pass">
+            パスフレーズ
+            <span className="field-hint">
+              {hasKey ? (
+                <>
+                  グループ <code className="fingerprint">{status?.fingerprint}</code>
+                  {status?.keyStore === "local" && "・鍵はローカル保存"}
+                </>
+              ) : (
+                "全端末で同じものを入力"
+              )}
+            </span>
+          </label>
+          <span className="field-control">
             <input
-              value={relayUrl}
-              onChange={(e) => setRelayUrl(e.target.value)}
-              placeholder="wss://clipkeep-relay.example.workers.dev"
+              id="sync-pass"
+              className="text-input pass"
+              type="password"
+              value={passphrase}
+              autoComplete="off"
+              onChange={(e) => setPassphrase(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !busy && passphrase.trim().length >= 10) void setPass();
+              }}
+              placeholder={hasKey ? "変更時のみ" : "10 文字以上"}
             />
             <button
-              disabled={relayUrl === settings.syncRelayUrl}
-              onClick={() => void save({ ...settings, syncRelayUrl: relayUrl })}
+              className="button"
+              disabled={busy || passphrase.trim().length < 10}
+              onClick={() => void setPass()}
             >
-              適用
+              {hasKey ? "変更" : "設定"}
             </button>
           </span>
-        </label>
-      )}
+        </div>
 
-      <div className="hint">{syncStatusLine(status)}</div>
-      {message && <div className="hint">{message}</div>}
-    </fieldset>
+        {showFolder && (
+          <div className="field stack">
+            <label htmlFor="sync-folder">
+              共有フォルダ
+              <span className="field-hint">Dropbox / iCloud Drive などのパス</span>
+            </label>
+            <span className="field-control wide">
+              <input
+                id="sync-folder"
+                className="text-input mono grow"
+                value={folder}
+                spellCheck={false}
+                onChange={(e) => setFolder(e.target.value)}
+                placeholder="/Users/me/Dropbox/clipkeep"
+              />
+              <button
+                className="button"
+                disabled={folder === settings.syncFolder}
+                onClick={() => void save({ ...settings, syncFolder: folder })}
+              >
+                適用
+              </button>
+            </span>
+          </div>
+        )}
+
+        {showRelay && (
+          <div className="field stack">
+            <label htmlFor="sync-relay">
+              リレー URL
+              <span className="field-hint">即時同期。中身は端末側で暗号化されます</span>
+            </label>
+            <span className="field-control wide">
+              <input
+                id="sync-relay"
+                className="text-input mono grow"
+                value={relayUrl}
+                spellCheck={false}
+                onChange={(e) => setRelayUrl(e.target.value)}
+                placeholder="wss://clipkeep-relay.example.workers.dev"
+              />
+              <button
+                className="button"
+                disabled={relayUrl === settings.syncRelayUrl}
+                onClick={() => void save({ ...settings, syncRelayUrl: relayUrl })}
+              >
+                適用
+              </button>
+            </span>
+          </div>
+        )}
+
+        {line && (
+          <div className="field status-field" role="status">
+            <span className={`status-dot ${tone}`} aria-hidden="true" />
+            <span className="status-line">{line}</span>
+          </div>
+        )}
+      </div>
+      {message && <p className="group-note">{message}</p>}
+    </section>
   );
 }

@@ -10,19 +10,21 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
         "label": "panel",
         "title": "clipkeep",
-        "width": 420,
-        "height": 480,
+        "width": 440,
+        "height": 560,
         "resizable": false,
         "decorations": false,
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
         "visibleOnAllWorkspaces": true,
-        "shadow": true
+        "shadow": true,
+        "transparent": true
       }
     ],
     "security": {

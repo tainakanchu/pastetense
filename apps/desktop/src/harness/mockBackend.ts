@@ -1,0 +1,214 @@
+/*
+ * In-memory backend for the browser dev harness (never bundled into the Tauri
+ * app: see `backend()` in lib/api.ts). Scenario comes from `?scenario=`.
+ */
+import type { Backend, Entry, Hole, HoleReason, Item, PanelView, Settings, SyncStatus } from "../lib/api";
+
+type Listener<T> = (payload: T) => void;
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+const params = new URLSearchParams(typeof location !== "undefined" ? location.search : "");
+export const scenario = params.get("scenario") ?? "default";
+
+type Seed = [ago: number, text: string] | [ago: number, hole: HoleReason];
+const REASONS: HoleReason[] = ["concealed", "too_large", "blank"];
+
+const PINNED: [number, string][] = [
+  [9 * DAY, "〒150-0002 東京都渋谷区渋谷2-21-1 渋谷ヒカリエ 11F"],
+  [12 * DAY, "git log --oneline --graph --decorate -20"],
+];
+
+const SEEDS: Seed[] = [
+  [2 * MIN, "https://github.com/tauri-apps/tauri/issues/9287"],
+  [3 * MIN, "concealed"],
+  [6 * MIN, "明日の打ち合わせ、15時からに変更になりました。資料は共有フォルダに置いてあります。"],
+  [9 * MIN, "const unlisten = await listen<Hole>('hole-added', (e) => {\n  punch(e.payload);\n});"],
+  [11 * MIN, "blank"],
+  [14 * MIN, "pnpm --filter desktop tauri build --target universal-apple-darwin"],
+  [18 * MIN, "too_large"],
+  [25 * MIN, "https://developer.mozilla.org/en-US/docs/Web/CSS/mask-image"],
+  [31 * MIN, "了解です！では木曜の午後でお願いします🙏"],
+  [40 * MIN, "concealed"],
+  [52 * MIN, "SELECT id, preview, last_used_at FROM items WHERE pinned = 0 ORDER BY last_used_at DESC LIMIT 200;"],
+  [64 * MIN, "Thanks — I'll take a look this afternoon and get back to you."],
+  [70 * MIN, "blank"],
+  [90 * MIN, "- [x] 設計レビュー\n- [ ] 穴のアニメーション\n- [ ] Windows の透過を確認"],
+  [2 * HOUR, "#0a66ff"],
+  [2.5 * HOUR, "too_large"],
+  [3 * HOUR, "https://www.figma.com/file/k2Jx9/clipkeep?node-id=12-34"],
+  [4 * HOUR, "ssh -i ~/.ssh/id_ed25519 deploy@203.0.113.42"],
+  [5 * HOUR, "concealed"],
+  [6 * HOUR, "お世話になっております。株式会社サンプルの田中です。"],
+  [8 * HOUR, '{\n  "hotkey": "CmdOrCtrl+Shift+V",\n  "maxItems": 1000,\n  "paused": false\n}'],
+  [9 * HOUR, "blank"],
+  [DAY + 2 * HOUR, "rgba(250, 250, 252, 0.94)"],
+  [DAY + 5 * HOUR, "https://ja.wikipedia.org/wiki/パンチカード"],
+  [DAY + 7 * HOUR, "too_large"],
+  [2 * DAY, "Q1 roadmap: LAN sync, snippets, encrypted history"],
+  [2 * DAY + HOUR, "brew install --cask clipkeep"],
+  [3 * DAY, "concealed"],
+  [3 * DAY + 2 * HOUR, "blank"],
+  [4 * DAY, "too_large"],
+  [5 * DAY, 'export PATH="$HOME/.cargo/bin:$PATH"'],
+];
+
+const isReason = (v: string): v is HoleReason => (REASONS as string[]).includes(v);
+
+let nextItemId = 1;
+let nextHoleId = 1;
+let items: Item[] = [];
+let holes: Hole[] = [];
+
+function makeItem(text: string, at: number, pinned = false): Item {
+  return {
+    kind: "item",
+    id: nextItemId++,
+    preview: text.slice(0, 400),
+    createdAt: at,
+    lastUsedAt: at,
+    pinned,
+    charCount: Array.from(text).length,
+    lineCount: text.split("\n").length,
+  };
+}
+
+function seed() {
+  const now = Date.now();
+  if (scenario === "empty") return;
+  for (const [ago, text] of PINNED) items.push(makeItem(text, now - ago, true));
+  for (const [ago, v] of SEEDS) {
+    if (isReason(v)) holes.push({ kind: "hole", id: `h${nextHoleId++}`, at: now - ago, reason: v });
+    else items.push(makeItem(v, now - ago));
+  }
+}
+seed();
+
+let settings: Settings = {
+  hotkey: "CmdOrCtrl+Shift+V",
+  maxItems: 1000,
+  paused: false,
+  launchAtLogin: true,
+  syncMode: "both",
+  syncFolder: "/Users/me/Library/CloudStorage/Dropbox/clipkeep",
+  syncRelayUrl: "wss://clipkeep-relay.example.workers.dev",
+};
+let fingerprint: string | null = "7f3a-c21e";
+
+function syncStatus(): SyncStatus {
+  const mode = settings.syncMode;
+  const transports: SyncStatus["transports"] = [];
+  const now = Date.now();
+  if (mode === "folder" || mode === "both")
+    transports.push({ name: "folder", connected: true, lastSyncAt: now - 2 * MIN, error: null });
+  if (mode === "relay" || mode === "both")
+    transports.push({ name: "relay", connected: true, lastSyncAt: now - 4_000, error: null });
+  return {
+    mode,
+    fingerprint,
+    keyStore: fingerprint ? "keychain" : null,
+    pending: 0,
+    transports,
+    error: mode !== "off" && !fingerprint ? "同期パスフレーズが未設定です" : null,
+  };
+}
+let axTrusted = scenario !== "noax";
+
+const listeners = {
+  history: new Set<Listener<void>>(),
+  shown: new Set<Listener<PanelView>>(),
+  hole: new Set<Listener<Hole>>(),
+};
+
+function on<T>(set: Set<Listener<T>>, cb: Listener<T>) {
+  set.add(cb);
+  return Promise.resolve(() => void set.delete(cb));
+}
+const emitHistory = () => listeners.history.forEach((cb) => cb());
+
+function list(query: string, limit: number): Entry[] {
+  const q = query.trim().toLowerCase();
+  const pinned = items.filter((i) => i.pinned).sort((a, b) => b.lastUsedAt - a.lastUsedAt);
+  const rest = items.filter((i) => !i.pinned);
+  if (q) {
+    return [...pinned, ...rest.sort((a, b) => b.lastUsedAt - a.lastUsedAt)]
+      .filter((i) => i.preview.toLowerCase().includes(q))
+      .slice(0, limit);
+  }
+  const timeOf = (e: Item | Hole) => (e.kind === "item" ? e.lastUsedAt : e.at);
+  const merged = [...rest, ...holes].sort((a, b) => timeOf(b) - timeOf(a));
+  return [...pinned, ...merged].slice(0, limit);
+}
+
+const delay = <T>(v: T, ms = 0) => new Promise<T>((r) => setTimeout(() => r(v), ms));
+
+export const mockBackend: Backend = {
+  listItems: (query, limit) => delay(list(query, limit)),
+  pasteItem: (id, mode) => {
+    const it = items.find((i) => i.id === id);
+    if (it) it.lastUsedAt = Date.now();
+    emitHistory();
+    return delay({
+      pasted: mode === "paste" && axTrusted,
+      message: mode === "paste" && !axTrusted ? "コピーしました（自動ペーストには権限が必要です）" : null,
+    });
+  },
+  togglePin: (id) => {
+    const it = items.find((i) => i.id === id);
+    if (it) it.pinned = !it.pinned;
+    return delay(it?.pinned ?? false);
+  },
+  deleteItem: (id) => {
+    items = items.filter((i) => i.id !== id);
+    return delay(undefined);
+  },
+  clearUnpinned: () => {
+    const n = items.filter((i) => !i.pinned).length;
+    items = items.filter((i) => i.pinned);
+    holes = [];
+    emitHistory();
+    return delay(n);
+  },
+  getSettings: () => delay({ ...settings }),
+  setSettings: (next) => {
+    settings = { ...next };
+    return delay({ ...settings });
+  },
+  hidePanel: () => delay(undefined),
+  accessibilityTrusted: (prompt) => {
+    if (prompt) axTrusted = true;
+    return delay(axTrusted);
+  },
+  checkUpdate: () => delay(null, 400),
+  installUpdate: () => delay(undefined),
+  onHistoryChanged: (cb) => on(listeners.history, cb as Listener<void>),
+  onPanelShown: (cb) => on(listeners.shown, cb),
+  onHoleAdded: (cb) => on(listeners.hole, cb),
+  syncStatus: () => delay(syncStatus()),
+  syncSetPassphrase: (passphrase) => {
+    let h = 0;
+    for (const c of passphrase) h = (h * 31 + (c.codePointAt(0) ?? 0)) >>> 0;
+    const hex = h.toString(16).padStart(8, "0");
+    fingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+    return delay(fingerprint, 500);
+  },
+};
+
+/** Test hooks for the harness / screenshots: `window.__clipkeepMock`. */
+export const mockControls = {
+  addHole(reason: HoleReason = "concealed") {
+    const hole: Hole = { kind: "hole", id: `h${nextHoleId++}`, at: Date.now(), reason };
+    holes.push(hole);
+    listeners.hole.forEach((cb) => cb(hole));
+    return hole.id;
+  },
+  addItem(text: string) {
+    items.push(makeItem(text, Date.now()));
+    emitHistory();
+  },
+  showPanel(view: PanelView = "list") {
+    listeners.shown.forEach((cb) => cb(view));
+  },
+};

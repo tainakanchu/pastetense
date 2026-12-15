@@ -43,3 +43,13 @@ export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now())
   if (s.pending > 0) parts.push(`未送信 ${s.pending} 件`);
   return parts.join(" / ");
 }
+
+export type SyncTone = "off" | "ok" | "idle" | "error";
+
+/** Colour of the status dot next to `syncStatusLine`. */
+export function syncStatusTone(s: SyncStatus | null): SyncTone {
+  if (!s || s.mode === "off") return "off";
+  if (s.error || s.transports.some((t) => t.error)) return "error";
+  if (s.transports.length > 0 && s.transports.every((t) => t.name === "folder" || t.connected)) return "ok";
+  return "idle";
+}

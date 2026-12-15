@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStatus } from "./api";
-import { relativeTime, syncStatusLine, truncatePreview } from "./format";
+import { relativeTime, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -65,5 +65,16 @@ describe("syncStatusLine", () => {
     expect(
       syncStatusLine({ ...base, transports: [{ name: "relay", connected: true, lastSyncAt: null, error: null }] }, now),
     ).toBe("リレー: 接続中");
+  });
+});
+
+describe("syncStatusTone", () => {
+  const base: SyncStatus = { mode: "both", fingerprint: "x", keyStore: "keychain", pending: 0, transports: [], error: null };
+  it("maps states to tones", () => {
+    expect(syncStatusTone(null)).toBe("off");
+    expect(syncStatusTone({ ...base, mode: "off" })).toBe("off");
+    expect(syncStatusTone({ ...base, error: "e" })).toBe("error");
+    expect(syncStatusTone({ ...base, transports: [{ name: "relay", connected: true, lastSyncAt: null, error: null }] })).toBe("ok");
+    expect(syncStatusTone({ ...base, transports: [{ name: "relay", connected: false, lastSyncAt: null, error: null }] })).toBe("idle");
   });
 });
