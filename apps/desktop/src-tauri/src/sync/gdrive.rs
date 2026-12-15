@@ -458,7 +458,7 @@ impl<H: Http> DriveApi for GoogleDrive<H> {
         .map_err(|e| DriveError::Other(e.to_string()))?;
         let mut rnd = [0u8; 12];
         getrandom::fill(&mut rnd).map_err(|e| DriveError::Other(e.to_string()))?;
-        let boundary = format!("clipkeep-{}", hex::encode(rnd));
+        let boundary = format!("pastetense-{}", hex::encode(rnd));
         let mut multipart = Vec::with_capacity(body.len() + meta.len() + 256);
         multipart.extend_from_slice(
             format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n")

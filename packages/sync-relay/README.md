@@ -1,6 +1,6 @@
-# clipkeep sync relay
+# pastetense sync relay
 
-clipkeep の端末間「即時同期」用の中継サーバーです。Cloudflare Workers + Durable Objects（SQLite ストレージ）で動きます。**実験的機能** です。
+pastetense の端末間「即時同期」用の中継サーバーです。Cloudflare Workers + Durable Objects（SQLite ストレージ）で動きます。**実験的機能** です。
 
 - `wss://<ホスト>/v1/rooms/<group_id>/ws` を、`group_id` ごとの Durable Object（ルーム）に振り分けます。
 - ルームは暗号化済みの封筒（送信端末 ID・端末内連番・暗号文）を一定期間保存し、同じルームに接続中の他の端末へ転送します。
@@ -18,7 +18,7 @@ pnpm exec wrangler login                 # ブラウザで Cloudflare にログ�
 pnpm run deploy                          # = wrangler deploy
 ```
 
-成功すると `https://clipkeep-relay.<あなたのサブドメイン>.workers.dev` のような URL が表示されます。
+成功すると `https://pastetense-relay.<あなたのサブドメイン>.workers.dev` のような URL が表示されます。
 名前を変えたい場合は `wrangler.jsonc` の `name` を編集してください。
 
 ## アプリ側の設定
@@ -26,7 +26,7 @@ pnpm run deploy                          # = wrangler deploy
 各端末の **設定 > 端末間同期（実験的）** で:
 
 1. 方式を「リレー（即時）」または「両方」にする
-2. リレー URL に `wss://clipkeep-relay.<サブドメイン>.workers.dev` を入力して「適用」（`https://` で入力しても `wss://` に読み替えます）
+2. リレー URL に `wss://pastetense-relay.<サブドメイン>.workers.dev` を入力して「適用」（`https://` で入力しても `wss://` に読み替えます）
 3. 全端末で **同じパスフレーズ** を設定し、表示される「グループ」コード（例 `1a2b-3c4d`）が全端末で一致することを確認
 
 状態欄に「リレー: 接続中」と出れば動いています。
@@ -41,7 +41,7 @@ pnpm --filter sync-relay dev             # http://127.0.0.1:8787 で起動（wra
 
 ```sh
 cd apps/desktop/src-tauri
-CLIPKEEP_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored two_devices
+PASTETENSE_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored two_devices
 ```
 
 Worker 単体のテストは `pnpm --filter sync-relay test`（Vitest + `@cloudflare/vitest-plugin`、オフラインで動作）。

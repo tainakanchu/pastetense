@@ -1,5 +1,5 @@
 /**
- * clipkeep sync relay: a Worker that routes
+ * pastetense sync relay: a Worker that routes
  *   wss://<host>/v1/rooms/<group_id>/ws
  * to one Durable Object per room. The room stores opaque, end-to-end
  * encrypted envelopes ({d: device, s: device seq, c: ciphertext}) for a
@@ -33,7 +33,7 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/") {
-      return new Response("clipkeep sync relay\n", { headers: { "content-type": "text/plain" } });
+      return new Response("pastetense sync relay\n", { headers: { "content-type": "text/plain" } });
     }
     const m = ROOM_PATH.exec(url.pathname);
     if (!m) return new Response("not found\n", { status: 404 });

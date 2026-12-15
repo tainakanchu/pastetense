@@ -562,7 +562,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "clipkeep"
+name = "pastetense"
 version = "0.1.0"
 dependencies = [
  "arboard",

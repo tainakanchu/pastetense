@@ -24,7 +24,7 @@ fn queued(state: &AppState, r: rusqlite::Result<impl Into<usize>>) {
                 state.sync.poke();
             }
         }
-        Err(e) => eprintln!("clipkeep: sync: {e}"),
+        Err(e) => eprintln!("pastetense: sync: {e}"),
     }
 }
 
@@ -219,7 +219,7 @@ pub async fn gdrive_logout(state: State<'_, AppState>) -> CmdResult<()> {
     if let Some(token) = token {
         let http = sync::http::ReqwestHttp::new()?;
         if let Err(e) = sync::oauth::revoke(&http, &token).await {
-            eprintln!("clipkeep: revoke: {e}");
+            eprintln!("pastetense: revoke: {e}");
         }
     }
     Ok(())

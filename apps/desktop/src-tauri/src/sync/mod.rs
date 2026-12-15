@@ -118,7 +118,7 @@ pub struct SyncStatus {
     pub pending: u64,
     pub transports: Vec<TransportStatus>,
     pub error: Option<String>,
-    /// This build has a Google OAuth client (CLIPKEEP_GOOGLE_CLIENT_ID).
+    /// This build has a Google OAuth client (PASTETENSE_GOOGLE_CLIENT_ID).
     pub drive_available: bool,
     /// A Google refresh token is stored.
     pub drive_logged_in: bool,
@@ -458,7 +458,7 @@ impl SyncHandle {
                     None => clear_drive_token(&db),
                 };
                 if let Err(e) = res {
-                    eprintln!("clipkeep: drive token: {e}");
+                    eprintln!("pastetense: drive token: {e}");
                 }
             }),
         ));
@@ -927,12 +927,12 @@ mod tests {
     }
 
     /// Needs a running relay, e.g. `pnpm --filter sync-relay dev` and
-    /// `CLIPKEEP_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored relay`.
+    /// `PASTETENSE_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored relay`.
     #[test]
     #[ignore]
     fn two_devices_sync_through_relay() {
-        let Ok(url) = std::env::var("CLIPKEEP_RELAY_URL") else {
-            panic!("set CLIPKEEP_RELAY_URL");
+        let Ok(url) = std::env::var("PASTETENSE_RELAY_URL") else {
+            panic!("set PASTETENSE_RELAY_URL");
         };
         let cfg = SyncConfig {
             mode: SyncMode::Relay,
@@ -976,7 +976,7 @@ mod tests {
     #[test]
     #[ignore]
     fn two_devices_sync_both() {
-        let url = std::env::var("CLIPKEEP_RELAY_URL").expect("set CLIPKEEP_RELAY_URL");
+        let url = std::env::var("PASTETENSE_RELAY_URL").expect("set PASTETENSE_RELAY_URL");
         let cfg = SyncConfig {
             mode: SyncMode::GdriveRelay,
             relay_url: url,
@@ -997,11 +997,11 @@ mod tests {
 
     /// Reconnect after the relay restarts. Run with the relay up, then stop and
     /// restart it while the test waits:
-    /// `CLIPKEEP_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored relay_reconnect`.
+    /// `PASTETENSE_RELAY_URL=ws://127.0.0.1:8787 cargo test -- --ignored relay_reconnect`.
     #[test]
     #[ignore]
     fn relay_reconnect() {
-        let url = std::env::var("CLIPKEEP_RELAY_URL").expect("set CLIPKEEP_RELAY_URL");
+        let url = std::env::var("PASTETENSE_RELAY_URL").expect("set PASTETENSE_RELAY_URL");
         let cfg = SyncConfig {
             mode: SyncMode::Relay,
             relay_url: url,

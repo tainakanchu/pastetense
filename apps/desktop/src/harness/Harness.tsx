@@ -6,7 +6,7 @@
  *   ?scenario=default|empty|search|settings|noax|live   (&q=… for search)
  *   settings variants: settings-relay (Drive+relay), settings-login (signed out), settings-nodrive
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
- *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__clipkeepMock
+ *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__pastetenseMock
  *                    .addHeldHole(secs) / .clearHeld() for more plugs, expiry, lock
  *   ?bg=desk|wallpaper|none
  *   ?core=#c6ff00     try another core colour
@@ -69,7 +69,7 @@ function Desktop() {
             <span className="hx-dot r" />
             <span className="hx-dot y" />
             <span className="hx-dot g" />
-            <span className="hx-title">HoleRow.tsx — clipkeep</span>
+            <span className="hx-title">HoleRow.tsx — pastetense</span>
           </div>
           <div className="hx-code">
             {CODE.map((line, i) => (
@@ -104,7 +104,7 @@ function Harness() {
 
 export function mountHarness(root: HTMLElement) {
   document.documentElement.classList.add("hx");
-  (window as unknown as { __clipkeepMock: typeof mockControls }).__clipkeepMock = mockControls;
+  (window as unknown as { __pastetenseMock: typeof mockControls }).__pastetenseMock = mockControls;
   const core = params.get("core");
   if (core) document.documentElement.style.setProperty("--core", core);
   if (scenario === "flood") setTimeout(() => mockControls.addHole("concealed"), 700);

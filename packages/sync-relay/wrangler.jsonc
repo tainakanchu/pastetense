@@ -1,6 +1,6 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "clipkeep-relay",
+  "name": "pastetense-relay",
   "main": "src/index.ts",
   "compatibility_date": "2026-06-01",
   "observability": { "enabled": false },

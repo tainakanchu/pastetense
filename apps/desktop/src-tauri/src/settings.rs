@@ -66,7 +66,7 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
         if let Err(e) = res {
             // Keep the previous hotkey/other changes consistent: roll back only this flag.
             next.launch_at_login = prev.launch_at_login;
-            eprintln!("clipkeep: autostart change failed: {e}");
+            eprintln!("pastetense: autostart change failed: {e}");
         }
     }
 
@@ -113,7 +113,7 @@ pub fn toggle_paused(app: &AppHandle) {
     if let Ok(mut s) = current {
         s.paused = !s.paused;
         if let Err(e) = apply(app, s) {
-            eprintln!("clipkeep: {e}");
+            eprintln!("pastetense: {e}");
         }
     }
 }

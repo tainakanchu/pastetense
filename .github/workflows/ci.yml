@@ -21,8 +21,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       # Optional (Drive sync). Empty on forks / when unset: the build just has Drive disabled.
-      CLIPKEEP_GOOGLE_CLIENT_ID: ${{ secrets.CLIPKEEP_GOOGLE_CLIENT_ID }}
-      CLIPKEEP_GOOGLE_CLIENT_SECRET: ${{ secrets.CLIPKEEP_GOOGLE_CLIENT_SECRET }}
+      PASTETENSE_GOOGLE_CLIENT_ID: ${{ secrets.PASTETENSE_GOOGLE_CLIENT_ID }}
+      PASTETENSE_GOOGLE_CLIENT_SECRET: ${{ secrets.PASTETENSE_GOOGLE_CLIENT_SECRET }}
     steps:
       - uses: actions/checkout@v5
 

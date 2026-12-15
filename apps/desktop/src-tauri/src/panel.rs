@@ -2,9 +2,9 @@
 //!
 //! On macOS the panel window is converted to a non-activating `NSPanel`
 //! (see [`macos`]): it floats over fullscreen apps, takes keyboard focus without
-//! activating clipkeep, and so the app the user was typing into stays active.
+//! activating pastetense, and so the app the user was typing into stays active.
 //! If that conversion fails at runtime, the regular window path is used
-//! (activate clipkeep on show, re-activate the previous app before pasting).
+//! (activate pastetense on show, re-activate the previous app before pasting).
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -179,7 +179,7 @@ mod macos {
     use super::LABEL;
 
     tauri_panel! {
-        panel!(ClipkeepPanel {
+        panel!(PastetensePanel {
             config: {
                 // Must become key so the webview receives keyboard input,
                 // without becoming main or activating the app.
@@ -198,15 +198,15 @@ mod macos {
 
     /// Converts the panel window in place. Leaves the regular window untouched on failure.
     pub fn convert(win: &WebviewWindow) {
-        let panel = match win.to_panel::<ClipkeepPanel<tauri::Wry>>() {
+        let panel = match win.to_panel::<PastetensePanel<tauri::Wry>>() {
             Ok(p) => p,
             Err(e) => {
-                eprintln!("clipkeep: NSPanel conversion failed, using a regular window: {e}");
+                eprintln!("pastetense: NSPanel conversion failed, using a regular window: {e}");
                 return;
             }
         };
         if let Err(e) = panel.add_style_mask(StyleMask::empty().nonactivating_panel().value()) {
-            eprintln!("clipkeep: non-activating style rejected, using a regular window: {e}");
+            eprintln!("pastetense: non-activating style rejected, using a regular window: {e}");
             // Undo the class change so tao keeps managing a plain NSWindow.
             let _ = panel.to_window();
             return;

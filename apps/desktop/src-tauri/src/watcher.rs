@@ -31,7 +31,7 @@ pub fn spawn(app: AppHandle) {
         .name("clipboard-watcher".into())
         .spawn(move || run(app));
     if let Err(e) = result {
-        eprintln!("clipkeep: failed to start clipboard watcher: {e}");
+        eprintln!("pastetense: failed to start clipboard watcher: {e}");
     }
 }
 
@@ -152,7 +152,7 @@ fn run(app: AppHandle) {
                 }
                 let _ = app.emit(HISTORY_CHANGED, ());
             }
-            Err(e) => eprintln!("clipkeep: failed to store clipboard item: {e}"),
+            Err(e) => eprintln!("pastetense: failed to store clipboard item: {e}"),
         }
     }
 }
@@ -241,7 +241,7 @@ pub(crate) fn ingest(
                 let queued = match sync::store::record_add(conn, text, now) {
                     Ok(q) => q,
                     Err(e) => {
-                        eprintln!("clipkeep: sync: {e}");
+                        eprintln!("pastetense: sync: {e}");
                         false
                     }
                 };

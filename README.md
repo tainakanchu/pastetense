@@ -1,4 +1,4 @@
-# clipkeep
+# pastetense
 
 macOS / Windows 向けの軽量クリップボード履歴アプリ（個人用・テキストのみ）。Tauri 2 + React。
 
@@ -76,16 +76,16 @@ Drive 同期には Google の OAuth クライアント ID が必要です。リ�
 5. ローカルでビルド・起動するとき:
 
    ```sh
-   export CLIPKEEP_GOOGLE_CLIENT_ID=xxxxxxxx.apps.googleusercontent.com
-   export CLIPKEEP_GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxx
+   export PASTETENSE_GOOGLE_CLIENT_ID=xxxxxxxx.apps.googleusercontent.com
+   export PASTETENSE_GOOGLE_CLIENT_SECRET=GOCSPX-xxxxxxxx
    pnpm tauri dev      # または pnpm tauri build
    ```
 
 6. GitHub Actions（リリース / CI）用にシークレットを登録:
 
    ```sh
-   gh secret set CLIPKEEP_GOOGLE_CLIENT_ID
-   gh secret set CLIPKEEP_GOOGLE_CLIENT_SECRET
+   gh secret set PASTETENSE_GOOGLE_CLIENT_ID
+   gh secret set PASTETENSE_GOOGLE_CLIENT_SECRET
    ```
 
 ## 開発
@@ -105,12 +105,12 @@ Linux は開発用にビルド・起動できるだけで、配布対象外で�
 
 ## 権限（macOS）
 
-自動貼り付け（⌘V の送信）には **システム設定 > プライバシーとセキュリティ > アクセシビリティ** で clipkeep の許可が必要です。未許可の場合はコピーのみ行い、パネル上部に案内が出ます。
+自動貼り付け（⌘V の送信）には **システム設定 > プライバシーとセキュリティ > アクセシビリティ** で pastetense の許可が必要です。未許可の場合はコピーのみ行い、パネル上部に案内が出ます。
 
 ## 署名なしビルドの初回起動
 
 - **macOS**: 初回は「開けません」と出るので **システム設定 > プライバシーとセキュリティ > 「このまま開く」**。またはターミナルで
-  `xattr -dr com.apple.quarantine /Applications/clipkeep.app`
+  `xattr -dr com.apple.quarantine /Applications/pastetense.app`
 - **Windows**: SmartScreen で **「詳細情報」→「実行」**。
 
 ## なぜ macOS は自己署名証明書で署名するのか
@@ -125,16 +125,16 @@ Linux は開発用にビルド・起動できるだけで、配布対象外で�
 ### 自己署名証明書の作成（1 回だけ）
 
 1. **キーチェーンアクセス** > メニュー **キーチェーンアクセス > 証明書アシスタント > 証明書を作成…**
-2. 名前: `clipkeep Self-Signed`（これが `APPLE_SIGNING_IDENTITY`）/ 固有名のタイプ: **自己署名ルート** / 証明書のタイプ: **コード署名**
+2. 名前: `pastetense Self-Signed`（これが `APPLE_SIGNING_IDENTITY`）/ 固有名のタイプ: **自己署名ルート** / 証明書のタイプ: **コード署名**
    - 「デフォルトを無効にする」にチェックして有効期間を長め（例: 3650 日）にしておくと安心
 3. 「ログイン」キーチェーンの **自分の証明書** で作成した証明書を右クリック > **書き出す…** > `.p12` 形式、パスワードを設定して保存
 
 ### GitHub Secrets の登録
 
 ```sh
-gh secret set APPLE_CERTIFICATE < <(base64 -i clipkeep.p12)
+gh secret set APPLE_CERTIFICATE < <(base64 -i pastetense.p12)
 gh secret set APPLE_CERTIFICATE_PASSWORD          # p12 のパスワードを入力
-gh secret set APPLE_SIGNING_IDENTITY --body "clipkeep Self-Signed"
+gh secret set APPLE_SIGNING_IDENTITY --body "pastetense Self-Signed"
 ```
 
 `.p12` はリポジトリに入れないでください（`.gitignore` 済み）。CI では一時キーチェーンに取り込んで署名します（`.github/workflows/release.yml`）。
@@ -143,14 +143,14 @@ gh secret set APPLE_SIGNING_IDENTITY --body "clipkeep Self-Signed"
 
 1. 署名鍵を生成:
    ```sh
-   pnpm tauri signer generate -w ~/.tauri/clipkeep.key
+   pnpm tauri signer generate -w ~/.tauri/pastetense.key
    ```
 2. `apps/desktop/src-tauri/tauri.conf.json` の `plugins.updater` を書き換え:
-   - `pubkey`: `~/.tauri/clipkeep.key.pub` の中身
-   - `endpoints`: `OWNER/REPO` を自分のリポジトリに
+   - `pubkey`: `~/.tauri/pastetense.key.pub` の中身
+   - `endpoints`: `https://github.com/tainakanchu/pastetense/releases/latest/download/latest.json`（フォークした場合は自分のリポジトリに）
 3. 秘密鍵を Secrets に登録:
    ```sh
-   gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/clipkeep.key
+   gh secret set TAURI_SIGNING_PRIVATE_KEY < ~/.tauri/pastetense.key
    gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD   # 生成時のパスワード
    ```
 
@@ -168,7 +168,7 @@ gh secret set APPLE_SIGNING_IDENTITY --body "clipkeep Self-Signed"
 
 ## データとプライバシー
 
-- 履歴は OS のアプリデータフォルダ（例: macOS `~/Library/Application Support/dev.clipkeep.desktop/history.sqlite3`）に保存されます。
+- 履歴は OS のアプリデータフォルダ（例: macOS `~/Library/Application Support/dev.pastetense.desktop/history.sqlite3`）に保存されます。
 - **履歴 DB は暗号化していません。**（同期で送る内容は暗号化します） 上記マーカー付きのコピーは保存しませんが、マーカーを付けないアプリからのパスワード等は保存され得ます。必要に応じてトレイから記録を一時停止してください。
 
 ## ライセンス

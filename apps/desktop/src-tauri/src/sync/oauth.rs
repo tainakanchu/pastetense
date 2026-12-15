@@ -2,8 +2,8 @@
 //! PKCE (S256) + `state`. The only scope is `drive.appdata` (a hidden,
 //! app-private folder in the user's Drive; no access to their files).
 //!
-//! The OAuth client is baked in at build time from `CLIPKEEP_GOOGLE_CLIENT_ID`
-//! / `CLIPKEEP_GOOGLE_CLIENT_SECRET` (a desktop client's secret is not
+//! The OAuth client is baked in at build time from `PASTETENSE_GOOGLE_CLIENT_ID`
+//! / `PASTETENSE_GOOGLE_CLIENT_SECRET` (a desktop client's secret is not
 //! confidential, but it is kept out of the repository anyway).
 
 use std::future::Future;
@@ -35,13 +35,13 @@ pub struct Client {
 
 /// The OAuth client built into this binary, if any.
 pub fn client() -> Option<Client> {
-    let id = option_env!("CLIPKEEP_GOOGLE_CLIENT_ID")?.trim();
+    let id = option_env!("PASTETENSE_GOOGLE_CLIENT_ID")?.trim();
     if id.is_empty() {
         return None;
     }
     Some(Client {
         id,
-        secret: option_env!("CLIPKEEP_GOOGLE_CLIENT_SECRET")
+        secret: option_env!("PASTETENSE_GOOGLE_CLIENT_SECRET")
             .unwrap_or("")
             .trim(),
     })
@@ -103,7 +103,7 @@ pub fn parse_request(head: &str) -> Callback {
 
 fn page(status: &str, title: &str, body: &str) -> Vec<u8> {
     let html = format!(
-        "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><title>clipkeep</title>\
+        "<!doctype html><html lang=\"ja\"><meta charset=\"utf-8\"><title>pastetense</title>\
          <style>body{{font:15px/1.6 system-ui,sans-serif;display:grid;place-items:center;\
          height:90vh;margin:0;color:#222}}@media(prefers-color-scheme:dark){{body{{background:#1c1c1e;color:#eee}}}}\
          main{{text-align:center}}h1{{font-size:18px;font-weight:600}}</style>\
@@ -197,7 +197,7 @@ impl LoginFlow {
                     page(
                         "200 OK",
                         "ログインしました",
-                        "clipkeep に戻ってください。このタブは閉じて大丈夫です。",
+                        "pastetense に戻ってください。このタブは閉じて大丈夫です。",
                     ),
                     Some(Ok(code)),
                 ),
@@ -205,7 +205,7 @@ impl LoginFlow {
                     page(
                         "200 OK",
                         "ログインできませんでした",
-                        "clipkeep に戻ってやり直してください。このタブは閉じて大丈夫です。",
+                        "pastetense に戻ってやり直してください。このタブは閉じて大丈夫です。",
                     ),
                     Some(Err(if error == "access_denied" {
                         "ログインがキャンセルされました".to_string()

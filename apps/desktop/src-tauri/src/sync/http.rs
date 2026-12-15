@@ -86,7 +86,7 @@ impl ReqwestHttp {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
-            .user_agent(concat!("clipkeep/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("pastetense/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self { client })

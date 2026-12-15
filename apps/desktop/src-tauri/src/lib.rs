@@ -59,7 +59,7 @@ pub fn run() {
             let handle = app.handle();
             panel::init(handle);
             if let Err(e) = settings::register_hotkey(handle, &settings.hotkey, None) {
-                eprintln!("clipkeep: {e}");
+                eprintln!("pastetense: {e}");
             }
             tray::create(handle, settings.paused)?;
             watcher::spawn(handle.clone());
@@ -101,7 +101,7 @@ pub fn run() {
             commands::gdrive_logout,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building clipkeep")
+        .expect("error while building pastetense")
         .run(|app, event| {
             if let RunEvent::Exit = event {
                 // Wipe held secrets before the process goes away.

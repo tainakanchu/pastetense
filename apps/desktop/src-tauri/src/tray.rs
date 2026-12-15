@@ -24,7 +24,7 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     *lock(&app.state::<AppState>().pause_menu_item) = Some(pause);
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("clipkeep")
+        .tooltip("pastetense")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
@@ -67,6 +67,6 @@ fn set_retina_template(tray: &tauri::tray::TrayIcon) {
         inner.set_icon_templated(Some(icon)).ok()
     });
     if !matches!(result, Ok(Some(()))) {
-        eprintln!("clipkeep: could not set the @2x tray template; keeping the 1x one");
+        eprintln!("pastetense: could not set the @2x tray template; keeping the 1x one");
     }
 }

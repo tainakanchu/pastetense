@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use super::op::Op;
 use super::transport::Envelope;
 
-const APP_SALT: &[u8] = b"clipkeep-sync-v1";
+const APP_SALT: &[u8] = b"pastetense-sync-v1";
 const NONCE_LEN: usize = 24;
 /// Argon2id: 64 MiB, 3 passes, 1 lane. Runs once when the passphrase is entered.
 const ARGON_M_KIB: u32 = 64 * 1024;
@@ -90,7 +90,7 @@ impl Keys {
     }
 
     fn aad(&self, device: &str, seq: u64) -> Vec<u8> {
-        format!("clipkeep/1|{}|{device}|{seq}", self.group_id).into_bytes()
+        format!("pastetense/1|{}|{device}|{seq}", self.group_id).into_bytes()
     }
 
     pub fn seal(&self, device: &str, seq: u64, op: &Op) -> Result<Envelope, String> {
@@ -148,7 +148,7 @@ pub mod keystore {
 
     #[cfg(any(target_os = "macos", windows))]
     fn entry(account: &str) -> Result<keyring::Entry, String> {
-        keyring::Entry::new("dev.clipkeep.desktop", account).map_err(|e| e.to_string())
+        keyring::Entry::new("dev.pastetense.desktop", account).map_err(|e| e.to_string())
     }
 
     /// Ok(true) if stored in the OS keychain, Ok(false) if unsupported here.

@@ -1,14 +1,14 @@
 [package]
-name = "clipkeep"
+name = "pastetense"
 version = "0.1.0"
 description = "Lightweight clipboard history"
-authors = ["clipkeep contributors"]
+authors = ["pastetense contributors"]
 license = "MIT"
 edition = "2021"
 rust-version = "1.85"
 
 [lib]
-name = "clipkeep_lib"
+name = "pastetense_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]

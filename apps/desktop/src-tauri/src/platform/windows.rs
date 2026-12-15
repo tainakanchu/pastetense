@@ -75,7 +75,7 @@ pub fn watch_lock_and_sleep(on_event: SessionCallback) {
                 return;
             };
             let instance = HINSTANCE(module.0);
-            let class = w!("clipkeep-session-watch");
+            let class = w!("pastetense-session-watch");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(session_wndproc),
                 hInstance: instance,
@@ -102,7 +102,7 @@ pub fn watch_lock_and_sleep(on_event: SessionCallback) {
                 return;
             };
             if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
-                eprintln!("clipkeep: session notifications unavailable: {e}");
+                eprintln!("pastetense: session notifications unavailable: {e}");
             }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -111,7 +111,7 @@ pub fn watch_lock_and_sleep(on_event: SessionCallback) {
             }
         });
     if let Err(e) = spawned {
-        eprintln!("clipkeep: failed to start session watcher: {e}");
+        eprintln!("pastetense: failed to start session watcher: {e}");
     }
 }
 

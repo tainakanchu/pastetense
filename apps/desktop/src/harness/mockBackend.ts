@@ -38,7 +38,7 @@ const SEEDS: Seed[] = [
   [90 * MIN, "- [x] 設計レビュー\n- [ ] 穴のアニメーション\n- [ ] Windows の透過を確認"],
   [2 * HOUR, "#0a66ff"],
   [2.5 * HOUR, "too_large"],
-  [3 * HOUR, "https://www.figma.com/file/k2Jx9/clipkeep?node-id=12-34"],
+  [3 * HOUR, "https://www.figma.com/file/k2Jx9/pastetense?node-id=12-34"],
   [4 * HOUR, "ssh -i ~/.ssh/id_ed25519 deploy@203.0.113.42"],
   [5 * HOUR, "concealed"],
   [6 * HOUR, "お世話になっております。株式会社サンプルの田中です。"],
@@ -48,7 +48,7 @@ const SEEDS: Seed[] = [
   [DAY + 5 * HOUR, "https://ja.wikipedia.org/wiki/パンチカード"],
   [DAY + 7 * HOUR, "too_large"],
   [2 * DAY, "Q1 roadmap: LAN sync, snippets, encrypted history"],
-  [2 * DAY + HOUR, "brew install --cask clipkeep"],
+  [2 * DAY + HOUR, "brew install --cask pastetense"],
   [3 * DAY, "concealed"],
   [3 * DAY + 2 * HOUR, "blank"],
   [4 * DAY, "too_large"],
@@ -112,7 +112,7 @@ let settings: Settings = {
   paused: false,
   launchAtLogin: true,
   syncMode: scenario === "settings-relay" ? "gdrive+relay" : scenario === "settings-nodrive" ? "relay" : "gdrive",
-  syncRelayUrl: "wss://clipkeep-relay.example.workers.dev",
+  syncRelayUrl: "wss://pastetense-relay.example.workers.dev",
   secretHold: scenario === "plug",
   secretHoldSecs: HOLD_SECS,
 };
@@ -270,7 +270,7 @@ export const mockBackend: Backend = {
   },
 };
 
-/** Test hooks for the harness / screenshots: `window.__clipkeepMock`. */
+/** Test hooks for the harness / screenshots: `window.__pastetenseMock`. */
 export const mockControls = {
   addHole(reason: HoleReason = "concealed") {
     const hole: Hole = { kind: "hole", id: `h${nextHoleId++}`, at: Date.now(), reason };

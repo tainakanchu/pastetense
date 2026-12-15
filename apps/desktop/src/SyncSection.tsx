@@ -200,7 +200,7 @@ export function SyncSection({ settings, save }: Props) {
                 value={relayUrl}
                 spellCheck={false}
                 onChange={(e) => setRelayUrl(e.target.value)}
-                placeholder="wss://clipkeep-relay.example.workers.dev"
+                placeholder="wss://pastetense-relay.example.workers.dev"
               />
               <button
                 className="button"
