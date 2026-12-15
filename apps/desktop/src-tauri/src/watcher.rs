@@ -7,9 +7,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 use rusqlite::Connection;
+use zeroize::Zeroizing;
 
 use crate::db::{self, Hole, HoleReason, Saved};
-use crate::platform;
+use crate::hold::{Held, SecretHold};
+use crate::platform::{self, Marker};
 use crate::state::AppState;
 use crate::sync;
 
@@ -52,6 +54,11 @@ fn run(app: AppHandle) {
         thread::sleep(POLL_INTERVAL);
         let state = app.state::<AppState>();
 
+        // Held secrets run out on their own; the panel drops the plug on refresh.
+        if state.held.expire(now_ms()) {
+            let _ = app.emit(HISTORY_CHANGED, ());
+        }
+
         let count = platform::change_count();
         let has_counter = count.is_some();
         if has_counter {
@@ -67,7 +74,33 @@ fn run(app: AppHandle) {
         }
 
         let max_items = state.max_items.load(Ordering::Relaxed);
-        let outcome = if platform::is_sensitive() {
+        let marker = platform::clipboard_marker();
+        if marker != Marker::None && state.is_concealed_self_write() {
+            // Our own paste of a held secret: not a new copy.
+            continue;
+        }
+        let hold_ttl = state.hold_ttl_ms().filter(|_| marker == Marker::Holdable);
+        let outcome = if let Some(ttl) = hold_ttl {
+            // Holdable concealed copy and the user opted in: read it into wiped
+            // memory only. It is never stored, logged or emitted.
+            if clipboard.is_none() {
+                clipboard = arboard::Clipboard::new().ok();
+            }
+            let secret = clipboard
+                .as_mut()
+                .and_then(|cb| cb.get_text().ok())
+                .map(Zeroizing::new);
+            let conn = state.db();
+            capture_concealed(
+                &conn,
+                &mut gate,
+                &state.held,
+                secret,
+                ttl,
+                max_items,
+                now_ms(),
+            )
+        } else if marker != Marker::None {
             // Never read the content of a concealed copy.
             let conn = state.db();
             ingest(&conn, &mut gate, Observed::Concealed, max_items, now_ms())
@@ -107,6 +140,9 @@ fn run(app: AppHandle) {
 
         match outcome {
             Ok(Outcome::Ignored) => {}
+            Ok(Outcome::Plugged) => {
+                let _ = app.emit(HISTORY_CHANGED, ());
+            }
             Ok(Outcome::Hole(hole)) => {
                 let _ = app.emit(HOLE_ADDED, hole);
             }
@@ -135,7 +171,11 @@ pub(crate) enum Observed<'a> {
 pub(crate) enum Outcome {
     Ignored,
     Hole(Hole),
-    Saved { queued: bool },
+    /// A repeat of the last concealed copy started holding its secret.
+    Plugged,
+    Saved {
+        queued: bool,
+    },
 }
 
 /// Why `text` would not be recorded, if at all.
@@ -154,6 +194,8 @@ pub(crate) fn skip_reason(text: &str) -> Option<HoleReason> {
 #[derive(Default)]
 pub(crate) struct HoleGate {
     last: Option<(HoleReason, Option<i64>, i64)>,
+    /// Id of the last hole recorded, so a burst can attach its secret to it.
+    last_hole: Option<String>,
 }
 
 /// Concealed copies cannot be compared by content; password managers often
@@ -175,6 +217,7 @@ impl HoleGate {
 
     fn reset(&mut self) {
         self.last = None;
+        self.last_hole = None;
     }
 }
 
@@ -214,8 +257,44 @@ pub(crate) fn ingest(
         return Ok(Outcome::Ignored);
     }
     let hole = db::record_hole(conn, reason, now)?;
+    gate.last_hole = Some(hole.id.clone());
     db::prune_holes(conn, max_items)?;
     Ok(Outcome::Hole(hole))
+}
+
+/// A holdable concealed copy while secret hold is on: recorded as an ordinary
+/// hole (time + reason), and `secret` is held in memory for that hole only.
+/// Repeated writes of the same copy (merged by the gate) update the held text
+/// but never extend its time.
+pub(crate) fn capture_concealed(
+    conn: &Connection,
+    gate: &mut HoleGate,
+    held: &SecretHold,
+    secret: Option<Zeroizing<String>>,
+    ttl_ms: i64,
+    max_items: u32,
+    now: i64,
+) -> rusqlite::Result<Outcome> {
+    let mut outcome = ingest(conn, gate, Observed::Concealed, max_items, now)?;
+    let Some(secret) = secret else {
+        return Ok(outcome);
+    };
+    match &mut outcome {
+        Outcome::Hole(hole) => {
+            if let Held::New(until) = held.hold(&hole.id, secret, now, ttl_ms) {
+                hole.held_until = Some(until);
+            }
+        }
+        Outcome::Ignored => {
+            if let Some(id) = gate.last_hole.as_deref() {
+                if matches!(held.hold(id, secret, now, ttl_ms), Held::New(_)) {
+                    outcome = Outcome::Plugged;
+                }
+            }
+        }
+        Outcome::Plugged | Outcome::Saved { .. } => {}
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -335,5 +414,116 @@ mod tests {
             Some(HoleReason::Blank),
             "ideographic space"
         );
+    }
+
+    const SECRET: &str = "pw-7Qx!correct-horse-battery-staple";
+
+    fn secret() -> Option<Zeroizing<String>> {
+        Some(Zeroizing::new(SECRET.to_owned()))
+    }
+
+    #[test]
+    fn concealed_copy_is_a_hole_with_a_held_secret() {
+        let c = db::open_in_memory().unwrap();
+        let held = SecretHold::default();
+        let mut g = HoleGate::default();
+        let Outcome::Hole(hole) =
+            capture_concealed(&c, &mut g, &held, secret(), 120_000, 100, 1_000).unwrap()
+        else {
+            panic!("expected a hole");
+        };
+        assert_eq!(hole.reason, HoleReason::Concealed);
+        assert_eq!(hole.held_until, Some(121_000));
+        assert_eq!(held.secret(&hole.id, 1_000).unwrap().as_str(), SECRET);
+
+        // The password manager writes again within the burst window: same hole,
+        // content replaced, time not extended.
+        let again = Some(Zeroizing::new("pw-2".to_owned()));
+        assert_eq!(
+            capture_concealed(&c, &mut g, &held, again, 120_000, 100, 1_400).unwrap(),
+            Outcome::Ignored
+        );
+        assert_eq!(held.secret(&hole.id, 1_400).unwrap().as_str(), "pw-2");
+        assert_eq!(held.held_until(&hole.id, 1_400), Some(121_000));
+        assert_eq!(hole_reasons(&c), ["concealed"]);
+
+        // Unreadable content: still an ordinary hole, nothing held.
+        let Outcome::Hole(h2) =
+            capture_concealed(&c, &mut g, &held, None, 120_000, 100, 9_000).unwrap()
+        else {
+            panic!("expected a hole");
+        };
+        assert_eq!(h2.held_until, None);
+    }
+
+    #[test]
+    fn a_burst_that_only_then_carries_text_plugs_the_existing_hole() {
+        let c = db::open_in_memory().unwrap();
+        let held = SecretHold::default();
+        let mut g = HoleGate::default();
+        let blank = Some(Zeroizing::new(String::new()));
+        let Outcome::Hole(hole) =
+            capture_concealed(&c, &mut g, &held, blank, 60_000, 100, 0).unwrap()
+        else {
+            panic!("expected a hole");
+        };
+        assert_eq!(hole.held_until, None);
+        assert_eq!(
+            capture_concealed(&c, &mut g, &held, secret(), 60_000, 100, 300).unwrap(),
+            Outcome::Plugged
+        );
+        assert_eq!(held.held_until(&hole.id, 300), Some(60_300));
+    }
+
+    /// The held secret must never reach the database file, its WAL, the sync
+    /// outbox or the list payload sent to the UI.
+    #[test]
+    fn held_secret_never_reaches_disk_or_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let held = SecretHold::default();
+        {
+            let c = db::open(&path).unwrap();
+            sync::store::set_emitting(&c, true).unwrap();
+            let mut g = HoleGate::default();
+            let out = capture_concealed(&c, &mut g, &held, secret(), 120_000, 100, 1_000).unwrap();
+            assert!(matches!(out, Outcome::Hole(_)));
+            // Ordinary copies around it go through sync as usual.
+            ingest(&c, &mut g, text("before and after"), 100, 2_000).unwrap();
+            capture_concealed(&c, &mut g, &held, secret(), 120_000, 100, 5_000).unwrap();
+
+            let mut entries = db::list_entries(&c, "", 100).unwrap();
+            held.annotate(&mut entries, 6_000);
+            let payload = serde_json::to_string(&entries).unwrap();
+            assert!(payload.contains("heldUntil"), "{payload}");
+            assert!(!payload.contains(SECRET), "{payload}");
+
+            let outbox: i64 = c
+                .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(outbox, 1, "only the ordinary copy is queued");
+            scan_dir(dir.path());
+        }
+        // Closed (WAL checkpointed into the main file): scan again.
+        scan_dir(dir.path());
+        assert!(!held.is_empty(), "sanity: the secret was held all along");
+    }
+
+    /// Scans every file of the database (main, WAL, SHM) for the secret.
+    /// Positive control: the ordinary copy is found, so the scan sees stored text.
+    fn scan_dir(dir: &std::path::Path) {
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        let mut saw_plain = false;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(
+                !contains(&bytes, SECRET.as_bytes()),
+                "secret found in {}",
+                path.display()
+            );
+            saw_plain |= contains(&bytes, b"before and after");
+        }
+        assert!(saw_plain, "control text not found: the scan is blind");
     }
 }

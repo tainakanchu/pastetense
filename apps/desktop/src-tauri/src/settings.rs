@@ -7,6 +7,7 @@ use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::db::{self, Settings};
+use crate::hold::{self, SecretHold};
 use crate::state::{lock, AppState};
 use crate::sync::SyncConfig;
 use crate::watcher::HISTORY_CHANGED;
@@ -47,6 +48,7 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     next.sync_folder = next.sync_folder.trim().to_string();
     next.sync_relay_url = next.sync_relay_url.trim().to_string();
     next.max_items = next.max_items.clamp(MIN_ITEMS, MAX_ITEMS);
+    next.secret_hold_secs = hold::clamp_secs(next.secret_hold_secs);
 
     if next.hotkey != prev.hotkey {
         if next.hotkey.is_empty() {
@@ -75,6 +77,12 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     }
     state.max_items.store(next.max_items, Ordering::Relaxed);
 
+    state.secret_hold.store(next.secret_hold, Ordering::Relaxed);
+    state
+        .secret_hold_secs
+        .store(next.secret_hold_secs, Ordering::Relaxed);
+    apply_hold(&state.held, &prev, &next);
+
     {
         let conn = state.db();
         db::save_settings(&conn, &next).map_err(|e| e.to_string())?;
@@ -90,6 +98,15 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     Ok(next)
 }
 
+/// Turning secret hold off drops everything held; a shorter time applies at once.
+fn apply_hold(held: &SecretHold, prev: &Settings, next: &Settings) {
+    if !next.secret_hold {
+        held.clear();
+    } else if next.secret_hold_secs < prev.secret_hold_secs {
+        held.shorten(i64::from(next.secret_hold_secs) * 1000);
+    }
+}
+
 /// Toggles capture from the tray menu.
 pub fn toggle_paused(app: &AppHandle) {
     let state = app.state::<AppState>();
@@ -99,5 +116,39 @@ pub fn toggle_paused(app: &AppHandle) {
         if let Err(e) = apply(app, s) {
             eprintln!("clipkeep: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn turning_secret_hold_off_clears_everything() {
+        let held = SecretHold::default();
+        let on = Settings {
+            secret_hold: true,
+            ..Settings::default()
+        };
+        held.hold("a", Zeroizing::new("pw".into()), 0, 120_000);
+        held.hold("b", Zeroizing::new("pw2".into()), 0, 120_000);
+        // Unrelated change: kept.
+        apply_hold(&held, &on, &on);
+        assert!(held.secret("a", 1).is_some());
+        // Shorter time: applies to what is already held.
+        let short = Settings {
+            secret_hold_secs: 30,
+            ..on.clone()
+        };
+        apply_hold(&held, &on, &short);
+        assert_eq!(held.held_until("a", 1), Some(30_000));
+        // Off: everything goes.
+        let off = Settings {
+            secret_hold: false,
+            ..on.clone()
+        };
+        apply_hold(&held, &short, &off);
+        assert!(held.is_empty());
     }
 }

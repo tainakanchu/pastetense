@@ -4,10 +4,14 @@ import {
   clampSelection,
   clockTime,
   firstSelectable,
+  formatRemaining,
   holeLabel,
+  isPlugged,
+  isSelectable,
   lineCount,
   nthItem,
   stepSelection,
+  unplugExpired,
   urlParts,
   visibleEntries,
 } from "./entries";
@@ -64,6 +68,62 @@ describe("hole-skipping navigation", () => {
     expect(visibleEntries(list, "")).toHaveLength(7);
     expect(visibleEntries(list, "  ")).toHaveLength(7);
     expect(visibleEntries(list, "item").every((e) => e.kind === "item")).toBe(true);
+  });
+});
+
+describe("plugged holes (secret hold)", () => {
+  const plugged = (id: string, heldUntil: number): Hole => ({ ...hole(id), heldUntil });
+  // I P H I H(P) I
+  const mixed: Entry[] = [item(1), plugged("p", 5_000), hole("x"), item(2), plugged("q", 9_000), item(3)];
+
+  it("is selectable only while plugged", () => {
+    expect(isSelectable(mixed[1])).toBe(true);
+    expect(isSelectable(mixed[2])).toBe(false);
+    expect(isPlugged(mixed[1])).toBe(true);
+    expect(isPlugged(item(9))).toBe(false);
+  });
+  it("lands on plugged holes and skips plain ones", () => {
+    expect(stepSelection(mixed, 0, 1)).toBe(1);
+    expect(stepSelection(mixed, 1, 1)).toBe(3);
+    expect(stepSelection(mixed, 3, 1)).toBe(4);
+    expect(stepSelection(mixed, 4, -1)).toBe(3);
+    expect(stepSelection(mixed, 3, -1)).toBe(1);
+    expect(firstSelectable([hole("a"), plugged("b", 1), item(1)])).toBe(1);
+    expect(clampSelection(mixed, 2)).toBe(3);
+  });
+  it("never numbers plugged holes for ⌘/Ctrl+1–9", () => {
+    expect(nthItem(mixed, 2)?.id).toBe(2);
+    expect(nthItem(mixed, 3)?.id).toBe(3);
+  });
+  it("never shows them while searching", () => {
+    expect(visibleEntries(mixed, "item").some((e) => e.kind === "hole")).toBe(false);
+  });
+  it("unplugs locally once the time is up, keeping identity otherwise", () => {
+    expect(unplugExpired(mixed, 4_999)).toBe(mixed);
+    const after = unplugExpired(mixed, 5_000);
+    expect(after).not.toBe(mixed);
+    expect(isPlugged(after[1])).toBe(false);
+    expect(after[1]).not.toHaveProperty("heldUntil");
+    expect(after[4]).toBe(mixed[4]);
+    expect(after[0]).toBe(mixed[0]);
+    // The selection moves off a lid that just popped out.
+    expect(clampSelection(after, 1)).toBe(3);
+  });
+  it("formats the time left as m:ss, rounding up", () => {
+    expect(formatRemaining(72_000)).toBe("1:12");
+    expect(formatRemaining(71_001)).toBe("1:12");
+    expect(formatRemaining(500)).toBe("0:01");
+    expect(formatRemaining(300_000)).toBe("5:00");
+    expect(formatRemaining(-5)).toBe("0:00");
+  });
+  it("labels a plugged hole with the time left", () => {
+    const now = new Date(2026, 11, 15, 14, 33).getTime();
+    const at = new Date(2026, 11, 15, 14, 32).getTime();
+    expect(holeLabel({ at, reason: "concealed", heldUntil: now + 72_000 }, now)).toBe(
+      "14:32 · 秘密（この端末で保持中・残り1:12）",
+    );
+    // Expired (before the refresh arrives): a plain hole again.
+    expect(holeLabel({ at, reason: "concealed", heldUntil: now }, now)).toBe("14:32 · 記録しなかった（秘密）");
   });
 });
 

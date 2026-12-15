@@ -5,6 +5,8 @@
  *
  *   ?scenario=default|empty|search|settings|noax|live   (&q=… for search)
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
+ *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__clipkeepMock
+ *                    .addHeldHole(secs) / .clearHeld() for more plugs, expiry, lock
  *   ?bg=desk|wallpaper|none
  *   ?core=#c6ff00     try another core colour
  */

@@ -4,6 +4,13 @@ import { ChevronLeftIcon } from "./icons";
 import { HotkeyField } from "./HotkeyField";
 import { SyncSection } from "./SyncSection";
 
+const HOLD_CHOICES: { secs: number; label: string }[] = [
+  { secs: 30, label: "30秒" },
+  { secs: 60, label: "1分" },
+  { secs: 120, label: "2分" },
+  { secs: 300, label: "5分" },
+];
+
 interface Props {
   onBack: () => void;
   onCleared: () => void;
@@ -17,7 +24,7 @@ export function SettingsView({ onBack, onCleared }: Props) {
   const [busy, setBusy] = useState(false);
   // Two-step confirm: native confirm() dialogs would blur (and thus hide) the panel.
   const [confirmClear, setConfirmClear] = useState(false);
-  const backRef = useRef<HTMLButtonElement>(null);
+  const titleRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     void api.getSettings().then((s) => {
@@ -26,8 +33,10 @@ export function SettingsView({ onBack, onCleared }: Props) {
   }, []);
 
   const loaded = settings !== null;
+  // Move focus into the view without lighting up a control: the title takes it
+  // (no ring), and the first Tab lands on "戻る" with the normal keyboard ring.
   useEffect(() => {
-    if (loaded) backRef.current?.focus();
+    if (loaded) titleRef.current?.focus({ preventScroll: true });
   }, [loaded]);
 
   const save = async (next: Settings) => {
@@ -54,11 +63,13 @@ export function SettingsView({ onBack, onCleared }: Props) {
   return (
     <div className="panel settings">
       <div className="settings-header">
-        <button ref={backRef} className="back" onClick={onBack} aria-label="履歴に戻る">
+        <button className="back" onClick={onBack} aria-label="履歴に戻る">
           <ChevronLeftIcon />
           <span>戻る</span>
         </button>
-        <h1>設定</h1>
+        <h1 ref={titleRef} tabIndex={-1}>
+          設定
+        </h1>
         <span className="settings-header-spacer" />
       </div>
 
@@ -128,6 +139,52 @@ export function SettingsView({ onBack, onCleared }: Props) {
                 onChange={(e) => void save({ ...settings, paused: e.target.checked })}
               />
             </label>
+          </section>
+
+          <section className="group-block" aria-labelledby="hold-title">
+            <h2 id="hold-title" className="group-title">
+              秘密のコピー
+            </h2>
+            <div className="group">
+              <label className="field toggle">
+                <span>
+                  少しの間だけ貼り付けられるようにする
+                  <span className="field-hint">記録はせず、時間が来たら消えます</span>
+                </span>
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  aria-describedby="hold-note"
+                  checked={settings.secretHold}
+                  onChange={(e) => void save({ ...settings, secretHold: e.target.checked })}
+                />
+              </label>
+              {settings.secretHold && (
+                <div className="field">
+                  <span id="hold-secs-label">保持する時間</span>
+                  <span className="segmented" role="radiogroup" aria-labelledby="hold-secs-label">
+                    {HOLD_CHOICES.map((c) => (
+                      <button
+                        key={c.secs}
+                        type="button"
+                        role="radio"
+                        aria-checked={settings.secretHoldSecs === c.secs}
+                        className={settings.secretHoldSecs === c.secs ? "segment on" : "segment"}
+                        onClick={() =>
+                          settings.secretHoldSecs !== c.secs && void save({ ...settings, secretHoldSecs: c.secs })
+                        }
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </span>
+                </div>
+              )}
+            </div>
+            <p id="hold-note" className="group-note">
+              パスワード管理アプリは意図的に消去します。保持はメモリ上・この端末だけ。
+            </p>
           </section>
 
           <SyncSection settings={settings} save={save} />

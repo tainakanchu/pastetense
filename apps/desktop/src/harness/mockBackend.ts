@@ -75,6 +75,20 @@ function makeItem(text: string, at: number, pinned = false): Item {
   };
 }
 
+/** Secret hold: hole id → held until (epoch ms). The mock never has a secret at all. */
+const held = new Map<string, number>();
+const HOLD_SECS = 120;
+
+function hold(id: string, until: number) {
+  held.set(id, until);
+  setTimeout(() => {
+    if (held.get(id) === until) {
+      held.delete(id);
+      emitHistory();
+    }
+  }, until - Date.now());
+}
+
 function seed() {
   const now = Date.now();
   if (scenario === "empty") return;
@@ -83,8 +97,14 @@ function seed() {
     if (isReason(v)) holes.push({ kind: "hole", id: `h${nextHoleId++}`, at: now - ago, reason: v });
     else items.push(makeItem(v, now - ago));
   }
+  if (scenario === "plug") {
+    // Copied from a password manager 48 s ago: 1:12 left of 2:00.
+    const at = now - 48_000;
+    const id = `h${nextHoleId++}`;
+    holes.push({ kind: "hole", id, at, reason: "concealed" });
+    hold(id, at + HOLD_SECS * 1000);
+  }
 }
-seed();
 
 let settings: Settings = {
   hotkey: "CmdOrCtrl+Shift+V",
@@ -94,6 +114,8 @@ let settings: Settings = {
   syncMode: "both",
   syncFolder: "/Users/me/Library/CloudStorage/Dropbox/clipkeep",
   syncRelayUrl: "wss://clipkeep-relay.example.workers.dev",
+  secretHold: scenario === "plug",
+  secretHoldSecs: HOLD_SECS,
 };
 let fingerprint: string | null = "7f3a-c21e";
 
@@ -127,6 +149,12 @@ function on<T>(set: Set<Listener<T>>, cb: Listener<T>) {
   return Promise.resolve(() => void set.delete(cb));
 }
 const emitHistory = () => listeners.history.forEach((cb) => cb());
+seed();
+
+function annotate(h: Hole): Hole {
+  const until = held.get(h.id);
+  return until === undefined ? h : { ...h, heldUntil: until };
+}
 
 function list(query: string, limit: number): Entry[] {
   const q = query.trim().toLowerCase();
@@ -138,7 +166,7 @@ function list(query: string, limit: number): Entry[] {
       .slice(0, limit);
   }
   const timeOf = (e: Item | Hole) => (e.kind === "item" ? e.lastUsedAt : e.at);
-  const merged = [...rest, ...holes].sort((a, b) => timeOf(b) - timeOf(a));
+  const merged = [...rest, ...holes.map(annotate)].sort((a, b) => timeOf(b) - timeOf(a));
   return [...pinned, ...merged].slice(0, limit);
 }
 
@@ -155,6 +183,10 @@ export const mockBackend: Backend = {
       message: mode === "paste" && !axTrusted ? "コピーしました（自動ペーストには権限が必要です）" : null,
     });
   },
+  pasteHeld: (holeId, mode) => {
+    if (!held.has(holeId)) return Promise.reject(new Error("保持期間が終わりました"));
+    return delay({ pasted: mode === "paste" && axTrusted, message: null });
+  },
   togglePin: (id) => {
     const it = items.find((i) => i.id === id);
     if (it) it.pinned = !it.pinned;
@@ -168,11 +200,16 @@ export const mockBackend: Backend = {
     const n = items.filter((i) => !i.pinned).length;
     items = items.filter((i) => i.pinned);
     holes = [];
+    held.clear();
     emitHistory();
     return delay(n);
   },
   getSettings: () => delay({ ...settings }),
   setSettings: (next) => {
+    if (!next.secretHold && held.size > 0) {
+      held.clear();
+      emitHistory();
+    }
     settings = { ...next };
     return delay({ ...settings });
   },
@@ -204,6 +241,20 @@ export const mockControls = {
     holes.push(hole);
     listeners.hole.forEach((cb) => cb(hole));
     return hole.id;
+  },
+  /** A concealed copy whose secret is held for `secs` (plugged hole). */
+  addHeldHole(secs: number = settings.secretHoldSecs) {
+    const now = Date.now();
+    const hole: Hole = { kind: "hole", id: `h${nextHoleId++}`, at: now, reason: "concealed" };
+    holes.push(hole);
+    hold(hole.id, now + secs * 1000);
+    listeners.hole.forEach((cb) => cb(annotate(hole)));
+    return hole.id;
+  },
+  /** Screen lock / sleep: every plug is dropped at once. */
+  clearHeld() {
+    held.clear();
+    emitHistory();
   },
   addItem(text: string) {
     items.push(makeItem(text, Date.now()));

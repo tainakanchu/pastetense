@@ -4,9 +4,20 @@ pub fn change_count() -> Option<i64> {
     None
 }
 
-pub fn is_sensitive() -> bool {
-    false
+use super::{Marker, SessionCallback};
+
+/// No marker conventions here: nothing is ever concealed, so nothing is held.
+pub fn clipboard_marker() -> Marker {
+    Marker::None
 }
+
+/// Never used (nothing is held here). Refuses rather than writing an unmarked
+/// copy that the watcher would then record as an ordinary item.
+pub fn write_concealed(_text: &str) -> Result<(), String> {
+    Err("この環境では使えません".into())
+}
+
+pub fn watch_lock_and_sleep(_on_event: SessionCallback) {}
 
 pub fn frontmost_app() -> Option<i64> {
     None

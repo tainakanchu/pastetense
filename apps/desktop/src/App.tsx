@@ -1,6 +1,15 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, events, type Entry, type Item, type PanelView, type PasteMode } from "./lib/api";
-import { clampSelection, entryKey, isItem, stepSelection, visibleEntries } from "./lib/entries";
+import { api, events, type Entry, type Hole, type Item, type PanelView, type PasteMode } from "./lib/api";
+import {
+  clampSelection,
+  entryKey,
+  isItem,
+  isPlugged,
+  isSelectable,
+  stepSelection,
+  unplugExpired,
+  visibleEntries,
+} from "./lib/entries";
 import { isMac } from "./lib/format";
 import { ItemRow } from "./ItemRow";
 import { HoleRow } from "./HoleRow";
@@ -15,6 +24,8 @@ const FRESH_MS = 400;
 const FLOOD_MS = 320;
 /** Never flash more often than this (photosensitivity). */
 const FLOOD_COOLDOWN_MS = 2000;
+/** How long an expired lid takes to pop out (CSS `lid-pop`). */
+const POP_MS = 180;
 
 const reducedMotion = () =>
   typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -42,6 +53,10 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const [width, setWidth] = useState(0);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
   const [flooding, setFlooding] = useState(false);
+  /** Per-second clock, only ticking while something is plugged (countdowns). */
+  const [tick, setTick] = useState(() => Date.now());
+  const [popping, setPopping] = useState<ReadonlySet<string>>(() => new Set());
+  const pluggedRef = useRef<ReadonlySet<string>>(new Set());
   const lastFloodRef = useRef(0);
   /** When the panel was last shown; concealed holes newer than this flood on the next open. */
   const lastShownRef = useRef(Date.now());
@@ -51,7 +66,9 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const queryRef = useRef(query);
   queryRef.current = query;
 
-  const visible = useMemo(() => visibleEntries(entries, query), [entries, query]);
+  const listed = useMemo(() => visibleEntries(entries, query), [entries, query]);
+  const visible = useMemo(() => unplugExpired(listed, tick), [listed, tick]);
+  const anyPlugged = visible.some(isPlugged);
 
   const refresh = useCallback(async (q: string = queryRef.current): Promise<Entry[]> => {
     try {
@@ -125,6 +142,28 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     return () => unsubs.forEach((p) => void p.then((un) => un()));
   }, [refresh, flood]);
 
+  // Countdowns on plugged holes.
+  useEffect(() => {
+    if (!anyPlugged) return;
+    setTick(Date.now());
+    const t = setInterval(() => setTick(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [anyPlugged]);
+
+  // A plug that just ran out pops its lid once (not under reduced motion).
+  useEffect(() => {
+    const still = new Set(visible.filter(isPlugged).map((h) => h.id));
+    const gone = [...pluggedRef.current].filter(
+      (id) => !still.has(id) && visible.some((e) => e.kind === "hole" && e.id === id),
+    );
+    pluggedRef.current = still;
+    if (gone.length === 0 || reducedMotion()) return;
+    setPopping((prev) => new Set([...prev, ...gone]));
+    setTimeout(() => {
+      setPopping((prev) => new Set([...prev].filter((id) => !gone.includes(id))));
+    }, POP_MS);
+  }, [visible]);
+
   // Relative times stay roughly current while the panel is open.
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30_000);
@@ -149,17 +188,17 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     listRef.current?.querySelector<HTMLElement>(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected]);
 
-  const paste = useCallback(async (item: Item | undefined, mode: PasteMode) => {
-    if (!item) return;
+  const paste = useCallback(async (entry: Entry | undefined, mode: PasteMode) => {
+    if (!isSelectable(entry) || !entry) return;
     try {
-      const res = await api.pasteItem(item.id, mode);
+      const res = entry.kind === "item" ? await api.pasteItem(entry.id, mode) : await api.pasteHeld(entry.id, mode);
       if (res.message) setNotice(res.message);
     } catch (e) {
       setNotice(String(e));
     }
   }, []);
 
-  // Shortcut digits 1–9 go to items only; holes are never numbered.
+  // Shortcut digits 1–9 go to items only; holes (plugged or not) are never numbered.
   const ordinals = useMemo(() => {
     const map = new Map<number, number>();
     let n = 0;
@@ -191,7 +230,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         setSelected((s) => stepSelection(visible, s, -1));
       } else if (e.key === "Enter") {
         e.preventDefault();
-        await paste(currentItem, e.shiftKey ? "copy" : "paste");
+        await paste(current, e.shiftKey ? "copy" : "paste");
       } else if (mod && e.key.toLowerCase() === "p") {
         e.preventDefault();
         if (currentItem) {
@@ -225,7 +264,10 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   }, [onKeyDown]);
 
   const onHover = useCallback((i: number) => setSelected(i), []);
-  const onActivate = useCallback((item: Item, shift: boolean) => void paste(item, shift ? "copy" : "paste"), [paste]);
+  const onActivate = useCallback(
+    (entry: Item | Hole, shift: boolean) => void paste(entry, shift ? "copy" : "paste"),
+    [paste],
+  );
 
   if (view === "settings") {
     return (
@@ -242,7 +284,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const hasPinned = isItem(visible[0]) && visible[0].pinned;
   const firstUnpinned = visible.findIndex((e) => !(isItem(e) && e.pinned));
   const active = visible[selected];
-  const activeId = isItem(active) ? `opt-${entryKey(active)}` : undefined;
+  const activeId = isSelectable(active) && active ? `opt-${entryKey(active)}` : undefined;
   const searching = query.trim() !== "";
 
   return (
@@ -321,7 +363,18 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   onActivate={onActivate}
                 />
               ) : (
-                <HoleRow hole={entry} domId={`opt-${key}`} width={width} now={now} fresh={fresh.has(entry.id)} />
+                <HoleRow
+                  hole={entry}
+                  index={i}
+                  domId={`opt-${key}`}
+                  width={width}
+                  now={isPlugged(entry) ? tick : now}
+                  fresh={fresh.has(entry.id)}
+                  selected={i === selected}
+                  popping={popping.has(entry.id)}
+                  onHover={onHover}
+                  onActivate={onActivate}
+                />
               )}
             </Fragment>
           );

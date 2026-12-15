@@ -35,10 +35,14 @@ base64 = "0.23.1"
 hex = "0.4.3"
 getrandom = "0.4.4"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+# Held secrets (in memory only) are wiped when dropped.
+zeroize = "1.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue", "NSNotification", "NSDistributedNotificationCenter", "NSOperation"] }
+# Screen lock / sleep observers (clear held secrets).
+block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
 keyring = { version = "3", features = ["apple-native"] }
 # Non-activating NSPanel for the popup (shows over fullscreen apps, keeps the target app active).
@@ -50,8 +54,11 @@ tray-icon = { version = "0.27", default-features = false }
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
+  "Win32_Graphics_Gdi",
   "Win32_System_DataExchange",
+  "Win32_System_LibraryLoader",
   "Win32_System_Memory",
+  "Win32_System_RemoteDesktop",
   "Win32_UI_WindowsAndMessaging",
 ] }
 

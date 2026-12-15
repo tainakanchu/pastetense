@@ -1,5 +1,6 @@
 mod commands;
 mod db;
+mod hold;
 mod panel;
 mod placement;
 mod platform;
@@ -9,7 +10,7 @@ mod sync;
 mod tray;
 mod watcher;
 
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::state::AppState;
@@ -61,6 +62,8 @@ pub fn run() {
             }
             tray::create(handle, settings.paused)?;
             watcher::spawn(handle.clone());
+            let on_lock = handle.clone();
+            platform::watch_lock_and_sleep(std::sync::Arc::new(move || clear_held(&on_lock)));
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -79,6 +82,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::list_items,
             commands::paste_item,
+            commands::paste_held,
             commands::toggle_pin,
             commands::delete_item,
             commands::clear_unpinned,
@@ -92,6 +96,21 @@ pub fn run() {
             commands::sync_status,
             commands::sync_set_passphrase,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running clipkeep");
+        .build(tauri::generate_context!())
+        .expect("error while building clipkeep")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                // Wipe held secrets before the process goes away.
+                clear_held(app);
+            }
+        });
+}
+
+/// Screen lock, sleep, quit: forget every held secret.
+fn clear_held(app: &AppHandle) {
+    if let Some(state) = app.try_state::<AppState>() {
+        if state.held.clear() {
+            let _ = app.emit(watcher::HISTORY_CHANGED, ());
+        }
+    }
 }

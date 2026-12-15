@@ -63,6 +63,9 @@ pub struct Hole {
     pub id: String,
     pub at: i64,
     pub reason: HoleReason,
+    /// Only while its secret is held in memory (`crate::hold`); never stored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_until: Option<i64>,
 }
 
 /// One row of the history list: `{"kind": "item", ...}` or `{"kind": "hole", ...}`.
@@ -86,6 +89,9 @@ pub struct Settings {
     pub sync_mode: SyncMode,
     pub sync_folder: String,
     pub sync_relay_url: String,
+    /// Keep concealed copies in memory for a while so they can be pasted (off by default).
+    pub secret_hold: bool,
+    pub secret_hold_secs: u32,
 }
 
 impl Default for Settings {
@@ -98,6 +104,8 @@ impl Default for Settings {
             sync_mode: SyncMode::Off,
             sync_folder: String::new(),
             sync_relay_url: String::new(),
+            secret_hold: false,
+            secret_hold_secs: crate::hold::DEFAULT_SECS,
         }
     }
 }
@@ -226,6 +234,7 @@ pub fn record_hole(conn: &Connection, reason: HoleReason, at: i64) -> rusqlite::
         id: hex::encode(raw),
         at,
         reason,
+        held_until: None,
     };
     conn.execute(
         "INSERT INTO skipped_events (id, at, reason) VALUES (?1, ?2, ?3)",
@@ -269,7 +278,12 @@ fn holes(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<Hole>> {
     for row in rows {
         let (id, at, reason) = row?;
         if let Some(reason) = HoleReason::parse(&reason) {
-            out.push(Hole { id, at, reason });
+            out.push(Hole {
+                id,
+                at,
+                reason,
+                held_until: None,
+            });
         }
     }
     Ok(out)
@@ -415,6 +429,10 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "sync_mode" => s.sync_mode = SyncMode::parse(&v),
             "sync_folder" => s.sync_folder = v,
             "sync_relay_url" => s.sync_relay_url = v,
+            "secret_hold" => s.secret_hold = v == "1",
+            "secret_hold_secs" => {
+                s.secret_hold_secs = v.parse().unwrap_or(s.secret_hold_secs);
+            }
             _ => {}
         }
     }
@@ -431,6 +449,8 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("sync_mode", s.sync_mode.as_str().to_string()),
         ("sync_folder", s.sync_folder.clone()),
         ("sync_relay_url", s.sync_relay_url.clone()),
+        ("secret_hold", flag(s.secret_hold)),
+        ("secret_hold_secs", s.secret_hold_secs.to_string()),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -582,6 +602,8 @@ mod tests {
             sync_mode: SyncMode::Both,
             sync_folder: "/tmp/x".into(),
             sync_relay_url: "wss://r.example".into(),
+            secret_hold: true,
+            secret_hold_secs: 30,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
@@ -679,6 +701,7 @@ mod tests {
             id: "x".into(),
             at: 5,
             reason: HoleReason::TooLarge,
+            held_until: None,
         });
         assert_eq!(
             serde_json::to_value(&hole).unwrap(),

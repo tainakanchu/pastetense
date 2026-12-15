@@ -53,7 +53,9 @@ pub async fn list_items(
     query: String,
     limit: u32,
 ) -> CmdResult<Vec<Entry>> {
-    db::list_entries(&state.db(), &query, limit).map_err(err)
+    let mut entries = db::list_entries(&state.db(), &query, limit).map_err(err)?;
+    state.held.annotate(&mut entries, now_ms());
+    Ok(entries)
 }
 
 #[tauri::command]
@@ -78,7 +80,32 @@ pub async fn paste_item(
         .and_then(|mut cb| cb.set_text(text))
         .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
     let _ = app.emit(HISTORY_CHANGED, ());
+    finish_paste(app, mode).await
+}
 
+/// Paste the secret held for a hole (see `hold`). It is written with the
+/// "do not record" markers so other clipboard managers skip it too, and it
+/// stays held until its original time runs out.
+#[tauri::command]
+pub async fn paste_held(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    hole_id: String,
+    mode: PasteMode,
+) -> CmdResult<PasteResult> {
+    let secret = state
+        .held
+        .secret(&hole_id, now_ms())
+        .ok_or("保持期間が終わりました")?;
+    state.mark_concealed_self_write();
+    platform::write_concealed(&secret)
+        .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
+    drop(secret);
+    finish_paste(app, mode).await
+}
+
+/// Hide the panel, give focus back and (for `Paste`) send the paste keystroke.
+async fn finish_paste(app: AppHandle, mode: PasteMode) -> CmdResult<PasteResult> {
     let trusted = platform::accessibility_trusted(false);
     let send_keys = mode == PasteMode::Paste && trusted;
     let worker_app = app.clone();
@@ -120,6 +147,8 @@ pub async fn delete_item(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
 pub async fn clear_unpinned(state: State<'_, AppState>) -> CmdResult<usize> {
     let conn = state.db();
     queued(&state, sync_store::record_clear_unpinned(&conn));
+    // Holes are cleared too, so nothing stays plugged.
+    state.held.clear();
     db::clear_unpinned(&conn).map_err(err)
 }
 

@@ -1,17 +1,28 @@
 //! Windows: clipboard sequence number, exclusion formats, foreground window.
 
 use std::ffi::c_void;
+use std::sync::OnceLock;
 
 use ::windows::core::w;
-use ::windows::Win32::Foundation::{HGLOBAL, HWND};
+use ::windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use ::windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
     OpenClipboard, RegisterClipboardFormatW,
 };
+use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use ::windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-use ::windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+use ::windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
+use ::windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
+    GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, TranslateMessage, MSG,
+    PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
+    WNDCLASSW, WTS_SESSION_LOCK,
+};
+
+use super::markers::{classify_windows, HistoryFlag, Marker};
+use super::SessionCallback;
 
 pub fn change_count() -> Option<i64> {
     // SAFETY: no preconditions.
@@ -19,19 +30,107 @@ pub fn change_count() -> Option<i64> {
 }
 
 /// Honors the formats documented in "Clipboard Formats > Cloud Clipboard and Clipboard History Formats".
-pub fn is_sensitive() -> bool {
+/// With the exclude marker present nothing else is opened or read.
+pub fn clipboard_marker() -> Marker {
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
-            return true;
+            return classify_windows(true, HistoryFlag::Absent);
         }
         let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        if history != 0 && IsClipboardFormatAvailable(history).is_ok() {
-            // Present with DWORD 0 => do not keep in history. If we cannot read it, be conservative.
-            return read_dword_format(history).is_none_or(|v| v == 0);
-        }
-        false
+        let flag = if history != 0 && IsClipboardFormatAvailable(history).is_ok() {
+            read_dword_format(history).map_or(HistoryFlag::Unreadable, HistoryFlag::Value)
+        } else {
+            HistoryFlag::Absent
+        };
+        classify_windows(false, flag)
     }
+}
+
+/// Writes `text` marked as excluded from monitoring and from clipboard history,
+/// so clipboard managers (and we ourselves) do not record or read it.
+pub fn write_concealed(text: &str) -> Result<(), String> {
+    use arboard::SetExtWindows;
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    cb.set()
+        .exclude_from_monitoring()
+        .exclude_from_history()
+        .text(text)
+        .map_err(|e| e.to_string())
+}
+
+static SESSION_CALLBACK: OnceLock<SessionCallback> = OnceLock::new();
+
+/// A hidden top-level window on its own thread receives `WM_WTSSESSION_CHANGE`
+/// (lock) and `WM_POWERBROADCAST` (suspend). Message-only windows would not get
+/// the power broadcast.
+pub fn watch_lock_and_sleep(on_event: SessionCallback) {
+    if SESSION_CALLBACK.set(on_event).is_err() {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("session-watch".into())
+        .spawn(|| unsafe {
+            let Ok(module) = GetModuleHandleW(None) else {
+                return;
+            };
+            let instance = HINSTANCE(module.0);
+            let class = w!("clipkeep-session-watch");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(session_wndproc),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            };
+            if RegisterClassW(&wc) == 0 {
+                return;
+            }
+            let Ok(hwnd) = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            ) else {
+                return;
+            };
+            if let Err(e) = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) {
+                eprintln!("clipkeep: session notifications unavailable: {e}");
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
+    if let Err(e) = spawned {
+        eprintln!("clipkeep: failed to start session watcher: {e}");
+    }
+}
+
+extern "system" fn session_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let event = wparam.0 as u32;
+    let fire = (msg == WM_WTSSESSION_CHANGE && event == WTS_SESSION_LOCK)
+        || (msg == WM_POWERBROADCAST && event == PBT_APMSUSPEND);
+    if fire {
+        if let Some(cb) = SESSION_CALLBACK.get() {
+            cb();
+        }
+    }
+    // SAFETY: default handling for everything else.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Reads a DWORD stored in a clipboard format. Opens and closes the clipboard.

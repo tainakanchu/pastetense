@@ -7,10 +7,14 @@ use tauri::menu::MenuItem;
 use tauri::Wry;
 
 use crate::db::Settings;
+use crate::hold::{self, SecretHold};
 use crate::sync::{OnChange, SyncHandle};
 
 /// How long a self-written clipboard value is ignored by the watcher.
 const SELF_WRITE_WINDOW: Duration = Duration::from_secs(3);
+/// After we write a held secret (with "do not record" markers, so it cannot be
+/// matched by content) any marked change in this window is our own.
+const CONCEALED_SELF_WRITE_WINDOW: Duration = Duration::from_millis(1500);
 
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
@@ -22,6 +26,11 @@ pub struct AppState {
     pub prev_app: Mutex<Option<i64>>,
     pub pause_menu_item: Mutex<Option<MenuItem<Wry>>>,
     pub sync: SyncHandle,
+    /// Concealed copies held in memory only (see `hold`).
+    pub held: SecretHold,
+    pub secret_hold: AtomicBool,
+    pub secret_hold_secs: AtomicU32,
+    concealed_self_write: Mutex<Option<Instant>>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -39,6 +48,10 @@ impl AppState {
             self_write: Mutex::new(None),
             prev_app: Mutex::new(None),
             pause_menu_item: Mutex::new(None),
+            held: SecretHold::default(),
+            secret_hold: AtomicBool::new(settings.secret_hold),
+            secret_hold_secs: AtomicU32::new(hold::clamp_secs(settings.secret_hold_secs)),
+            concealed_self_write: Mutex::new(None),
         }
     }
 
@@ -48,6 +61,23 @@ impl AppState {
 
     pub fn is_paused(&self) -> bool {
         self.paused.load(Ordering::Relaxed)
+    }
+
+    /// Hold time in ms while secret hold is on, else `None`.
+    pub fn hold_ttl_ms(&self) -> Option<i64> {
+        self.secret_hold
+            .load(Ordering::Relaxed)
+            .then(|| i64::from(self.secret_hold_secs.load(Ordering::Relaxed)) * 1000)
+    }
+
+    pub fn mark_concealed_self_write(&self) {
+        *lock(&self.concealed_self_write) = Some(Instant::now());
+    }
+
+    /// True while a marked clipboard change is most likely our own paste of a held secret.
+    pub fn is_concealed_self_write(&self) -> bool {
+        lock(&self.concealed_self_write)
+            .is_some_and(|at| at.elapsed() < CONCEALED_SELF_WRITE_WINDOW)
     }
 
     pub fn mark_self_write(&self, hash: i64) {
