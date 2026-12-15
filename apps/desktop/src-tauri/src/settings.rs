@@ -8,6 +8,7 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 use crate::db::{self, Settings};
 use crate::state::{lock, AppState};
+use crate::sync::SyncConfig;
 use crate::watcher::HISTORY_CHANGED;
 
 pub const MIN_ITEMS: u32 = 10;
@@ -43,6 +44,8 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     let prev = db::load_settings(&state.db()).map_err(|e| e.to_string())?;
 
     next.hotkey = next.hotkey.trim().to_string();
+    next.sync_folder = next.sync_folder.trim().to_string();
+    next.sync_relay_url = next.sync_relay_url.trim().to_string();
     next.max_items = next.max_items.clamp(MIN_ITEMS, MAX_ITEMS);
 
     if next.hotkey != prev.hotkey {
@@ -78,6 +81,10 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
         if next.max_items < prev.max_items {
             db::prune(&conn, next.max_items).map_err(|e| e.to_string())?;
         }
+    }
+    let sync_cfg = SyncConfig::from_settings(&next);
+    if sync_cfg != SyncConfig::from_settings(&prev) {
+        state.sync.restart(&sync_cfg);
     }
     let _ = app.emit(HISTORY_CHANGED, ());
     Ok(next)

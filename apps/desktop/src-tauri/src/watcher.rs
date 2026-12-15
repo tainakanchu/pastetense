@@ -8,6 +8,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::db::{self, Saved};
 use crate::platform;
 use crate::state::AppState;
+use crate::sync;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
 pub const HISTORY_CHANGED: &str = "history-changed";
@@ -76,10 +77,18 @@ fn run(app: AppHandle) {
             continue;
         }
 
+        let mut queued = false;
         let result = {
             let conn = state.db();
-            db::save(&conn, &text, now_ms()).and_then(|saved| {
+            let now = now_ms();
+            db::save(&conn, &text, now).and_then(|saved| {
+                // Sync bookkeeping must never block capturing.
+                match sync::store::record_add(&conn, &text, now) {
+                    Ok(q) => queued = q,
+                    Err(e) => eprintln!("clipkeep: sync: {e}"),
+                }
                 if matches!(saved, Saved::Inserted(_)) {
+                    // Pruning is local-only: it never emits Delete ops.
                     db::prune(
                         &conn,
                         state.max_items.load(std::sync::atomic::Ordering::Relaxed),
@@ -88,6 +97,9 @@ fn run(app: AppHandle) {
                 Ok(())
             })
         };
+        if queued {
+            state.sync.poke();
+        }
         drop(text);
         match result {
             Ok(()) => {

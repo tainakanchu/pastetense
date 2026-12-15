@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, type Settings, type UpdateInfo } from "./lib/api";
+import { SyncSection } from "./SyncSection";
 
 interface Props {
   onBack: () => void;
@@ -92,6 +93,8 @@ export function SettingsView({ onBack, onCleared }: Props) {
         />
         記録を一時停止
       </label>
+
+      <SyncSection settings={settings} save={save} />
 
       <div className="actions">
         <button

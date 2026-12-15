@@ -25,13 +25,25 @@ serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 arboard = { version = "3.6", default-features = false }
 enigo = "0.6"
+tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
+hkdf = "0.13.0"
+sha2 = "0.11.0"
+chacha20poly1305 = "0.11.0"
+base64 = "0.23.1"
+hex = "0.4.3"
+getrandom = "0.4.4"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
+keyring = { version = "3", features = ["apple-native"] }
 
 [target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_System_DataExchange",
@@ -45,3 +57,12 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+# Argon2 runs once per passphrase entry; keep it fast in debug builds/tests too.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3

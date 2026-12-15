@@ -16,6 +16,28 @@ export interface Settings {
   maxItems: number;
   paused: boolean;
   launchAtLogin: boolean;
+  syncMode: SyncMode;
+  syncFolder: string;
+  syncRelayUrl: string;
+}
+
+export type SyncMode = "off" | "folder" | "relay" | "both";
+
+export interface TransportStatus {
+  name: "folder" | "relay";
+  connected: boolean;
+  lastSyncAt: number | null;
+  error: string | null;
+}
+
+export interface SyncStatus {
+  mode: SyncMode;
+  /** Short code derived from the passphrase; equal on devices that sync together. */
+  fingerprint: string | null;
+  keyStore: "keychain" | "local" | null;
+  pending: number;
+  transports: TransportStatus[];
+  error: string | null;
 }
 
 export type PasteMode = "paste" | "copy";
@@ -45,6 +67,9 @@ export const api = {
   accessibilityTrusted: (prompt: boolean) => invoke<boolean>("accessibility_trusted", { prompt }),
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
+  syncSetPassphrase: (passphrase: string) => invoke<string>("sync_set_passphrase", { passphrase }),
 };
 
 export const events = {

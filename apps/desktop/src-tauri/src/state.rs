@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
@@ -7,12 +7,13 @@ use tauri::menu::MenuItem;
 use tauri::Wry;
 
 use crate::db::Settings;
+use crate::sync::{OnChange, SyncHandle};
 
 /// How long a self-written clipboard value is ignored by the watcher.
 const SELF_WRITE_WINDOW: Duration = Duration::from_secs(3);
 
 pub struct AppState {
-    db: Mutex<Connection>,
+    db: Arc<Mutex<Connection>>,
     pub paused: AtomicBool,
     pub max_items: AtomicU32,
     /// Hash + time of the last text this app wrote to the clipboard.
@@ -20,6 +21,7 @@ pub struct AppState {
     /// App that had focus before the panel was shown (pid on macOS, HWND on Windows).
     pub prev_app: Mutex<Option<i64>>,
     pub pause_menu_item: Mutex<Option<MenuItem<Wry>>>,
+    pub sync: SyncHandle,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -27,9 +29,11 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppState {
-    pub fn new(conn: Connection, settings: &Settings) -> Self {
+    pub fn new(conn: Connection, settings: &Settings, on_remote_change: OnChange) -> Self {
+        let db = Arc::new(Mutex::new(conn));
         Self {
-            db: Mutex::new(conn),
+            sync: SyncHandle::new(db.clone(), on_remote_change),
+            db,
             paused: AtomicBool::new(settings.paused),
             max_items: AtomicU32::new(settings.max_items),
             self_write: Mutex::new(None),

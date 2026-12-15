@@ -6,6 +6,7 @@ use tauri_plugin_updater::UpdaterExt;
 
 use crate::db::{self, Item, Settings};
 use crate::state::AppState;
+use crate::sync::{self, store as sync_store, SyncStatus};
 use crate::watcher::{now_ms, HISTORY_CHANGED};
 use crate::{panel, platform, settings};
 
@@ -13,6 +14,18 @@ type CmdResult<T> = Result<T, String>;
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// Sync bookkeeping never fails a user action; it only wakes the transports.
+fn queued(state: &AppState, r: rusqlite::Result<impl Into<usize>>) {
+    match r {
+        Ok(n) => {
+            if n.into() > 0 {
+                state.sync.poke();
+            }
+        }
+        Err(e) => eprintln!("clipkeep: sync: {e}"),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -55,7 +68,9 @@ pub async fn paste_item(
         let text = db::content(&conn, id)
             .map_err(err)?
             .ok_or("項目が見つかりません")?;
-        db::touch(&conn, id, now_ms()).map_err(err)?;
+        let now = now_ms();
+        db::touch(&conn, id, now).map_err(err)?;
+        queued(&state, sync_store::record_add(&conn, &text, now));
         text
     };
     state.mark_self_write(db::hash_text(&text));
@@ -88,17 +103,48 @@ pub async fn paste_item(
 
 #[tauri::command]
 pub async fn toggle_pin(state: State<'_, AppState>, id: i64) -> CmdResult<bool> {
-    db::toggle_pin(&state.db(), id).map_err(err)
+    let conn = state.db();
+    let pinned = db::toggle_pin(&conn, id).map_err(err)?;
+    queued(&state, sync_store::record_pin(&conn, id, pinned));
+    Ok(pinned)
 }
 
 #[tauri::command]
 pub async fn delete_item(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    db::delete(&state.db(), id).map_err(err)
+    let conn = state.db();
+    queued(&state, sync_store::record_delete(&conn, id));
+    db::delete(&conn, id).map_err(err)
 }
 
 #[tauri::command]
 pub async fn clear_unpinned(state: State<'_, AppState>) -> CmdResult<usize> {
-    db::clear_unpinned(&state.db()).map_err(err)
+    let conn = state.db();
+    queued(&state, sync_store::record_clear_unpinned(&conn));
+    db::clear_unpinned(&conn).map_err(err)
+}
+
+#[tauri::command]
+pub async fn sync_status(state: State<'_, AppState>) -> CmdResult<SyncStatus> {
+    Ok(state.sync.status())
+}
+
+/// Derive keys from the passphrase (Argon2id, ~0.5 s) and restart sync.
+/// Returns the group fingerprint to compare across devices.
+#[tauri::command]
+pub async fn sync_set_passphrase(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> CmdResult<String> {
+    let master =
+        tauri::async_runtime::spawn_blocking(move || sync::crypto::derive_master(&passphrase))
+            .await
+            .map_err(err)??;
+    let fingerprint = state.sync.set_master(&master)?;
+    let settings = db::load_settings(&state.db()).map_err(err)?;
+    state
+        .sync
+        .restart(&sync::SyncConfig::from_settings(&settings));
+    Ok(fingerprint)
 }
 
 #[tauri::command]

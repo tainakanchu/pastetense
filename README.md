@@ -13,7 +13,9 @@ macOS / Windows 向けの軽量クリップボード履歴アプリ（個人用�
   - Windows: `ExcludeClipboardContentFromMonitorProcessing`、`CanIncludeInClipboardHistory = 0`
 - トレイメニュー（開く / 記録の一時停止 / 設定 / 終了）、ログイン時起動、手動アップデート確認
 
-対象外（v1）: 画像、スニペット、同期、暗号化、OCR など。
+- 端末間同期（**実験的**）: 共有フォルダ経由、または自前のリレー（Cloudflare Workers）経由の即時同期。エンドツーエンド暗号化
+
+対象外（v1）: 画像、スニペット、履歴 DB の暗号化、OCR など。
 
 ### キー操作
 
@@ -28,6 +30,22 @@ macOS / Windows 向けの軽量クリップボード履歴アプリ（個人用�
 | ⌘/Ctrl + , | 設定 |
 | Esc | 閉じる |
 
+## 端末間同期（実験的）
+
+設定画面の「端末間同期」で方式とパスフレーズを設定します。全端末で同じパスフレーズを入れ、表示される「グループ」コードが一致すれば同じグループです。
+
+- **共有フォルダ**: Dropbox / iCloud Drive / OneDrive などのフォルダを指定。`<フォルダ>/clipkeep-sync/<group_id>/<端末ID>.log` に暗号化済みの操作ログを追記し、他端末のログを 10 秒ごとに読みます。
+- **リレー（即時）**: 自分の Cloudflare アカウントにデプロイした中継サーバー経由で即時に反映。手順は [packages/sync-relay/README.md](packages/sync-relay/README.md)。
+- **両方**: 併用（重複は自動で除去）。
+
+仕組み:
+
+- 同期されるのは「追加・再利用（貼り付け）」「ピン留め」「削除 / 消去」。同じテキストは全端末で 1 項目として扱います。
+- 競合は項目ごと・属性ごとに「新しい方が勝つ」（ハイブリッド論理時計）。削除後に新しくコピーされたものは復活します。
+- 件数上限による自動削除は各端末ローカルのみ（他端末から消えません）。128 KiB を超えるテキストは同期しません。
+- パスフレーズから Argon2id で鍵を導出し、各操作を XChaCha20-Poly1305 で暗号化してから送ります。フォルダやリレーにあるのは暗号文だけです。導出した鍵は macOS ではキーチェーン、Windows では資格情報マネージャーに保存します。
+- 既知の制限: 同期オフ中に削除した項目は他端末に伝わりません。フォルダのログは今のところ縮小（コンパクション）されず増え続けます。
+
 ## 開発
 
 必要: Node.js 22+, pnpm, Rust (stable)。Linux は Tauri の依存（`libwebkit2gtk-4.1-dev` など）も必要。
@@ -35,7 +53,8 @@ macOS / Windows 向けの軽量クリップボード履歴アプリ（個人用�
 ```sh
 pnpm i
 pnpm tauri dev      # 開発起動
-pnpm test           # vitest
+pnpm test           # vitest（アプリ + リレー）
+pnpm relay:dev      # 同期リレーをローカル起動（wrangler dev）
 pnpm typecheck
 cd apps/desktop/src-tauri && cargo test
 ```
@@ -107,8 +126,8 @@ gh secret set APPLE_SIGNING_IDENTITY --body "clipkeep Self-Signed"
 
 ## データとプライバシー
 
-- 履歴は OS のアプリデータフォルダ（例: macOS `~/Library/Application Support/dev.clipkeep.app/history.sqlite3`）に保存されます。
-- **v1 では暗号化していません。** 上記マーカー付きのコピーは保存しませんが、マーカーを付けないアプリからのパスワード等は保存され得ます。必要に応じてトレイから記録を一時停止してください。
+- 履歴は OS のアプリデータフォルダ（例: macOS `~/Library/Application Support/dev.clipkeep.desktop/history.sqlite3`）に保存されます。
+- **履歴 DB は暗号化していません。**（同期で送る内容は暗号化します） 上記マーカー付きのコピーは保存しませんが、マーカーを付けないアプリからのパスワード等は保存され得ます。必要に応じてトレイから記録を一時停止してください。
 
 ## ライセンス
 

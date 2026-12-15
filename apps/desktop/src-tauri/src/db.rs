@@ -5,6 +5,8 @@ use std::path::Path;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::sync::SyncMode;
+
 /// Texts larger than this (in bytes) are not stored.
 pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 /// Number of characters sent to the UI for each row.
@@ -30,6 +32,9 @@ pub struct Settings {
     pub max_items: u32,
     pub paused: bool,
     pub launch_at_login: bool,
+    pub sync_mode: SyncMode,
+    pub sync_folder: String,
+    pub sync_relay_url: String,
 }
 
 impl Default for Settings {
@@ -39,6 +44,9 @@ impl Default for Settings {
             max_items: 1000,
             paused: false,
             launch_at_login: false,
+            sync_mode: SyncMode::Off,
+            sync_folder: String::new(),
+            sync_relay_url: String::new(),
         }
     }
 }
@@ -100,6 +108,7 @@ fn init(conn: Connection) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "cache_size", -512)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(crate::sync::store::SCHEMA)?;
     Ok(conn)
 }
 
@@ -246,6 +255,9 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "max_items" => s.max_items = v.parse().unwrap_or(s.max_items),
             "paused" => s.paused = v == "1",
             "launch_at_login" => s.launch_at_login = v == "1",
+            "sync_mode" => s.sync_mode = SyncMode::parse(&v),
+            "sync_folder" => s.sync_folder = v,
+            "sync_relay_url" => s.sync_relay_url = v,
             _ => {}
         }
     }
@@ -259,6 +271,9 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("max_items", s.max_items.to_string()),
         ("paused", flag(s.paused)),
         ("launch_at_login", flag(s.launch_at_login)),
+        ("sync_mode", s.sync_mode.as_str().to_string()),
+        ("sync_folder", s.sync_folder.clone()),
+        ("sync_relay_url", s.sync_relay_url.clone()),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -407,6 +422,9 @@ mod tests {
             max_items: 50,
             paused: true,
             launch_at_login: true,
+            sync_mode: SyncMode::Both,
+            sync_folder: "/tmp/x".into(),
+            sync_relay_url: "wss://r.example".into(),
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);

@@ -4,10 +4,11 @@ mod panel;
 mod platform;
 mod settings;
 mod state;
+mod sync;
 mod tray;
 mod watcher;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 use tauri_plugin_global_shortcut::ShortcutState;
 
 use crate::state::AppState;
@@ -40,7 +41,14 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("history.sqlite3"))?;
             let settings = db::load_settings(&conn)?;
-            app.manage(AppState::new(conn, &settings));
+            let emitter = app.handle().clone();
+            let on_remote_change: sync::OnChange = std::sync::Arc::new(move || {
+                let _ = emitter.emit(watcher::HISTORY_CHANGED, ());
+            });
+            app.manage(AppState::new(conn, &settings, on_remote_change));
+            app.state::<AppState>()
+                .sync
+                .restart(&sync::SyncConfig::from_settings(&settings));
 
             let handle = app.handle();
             if let Err(e) = settings::register_hotkey(handle, &settings.hotkey, None) {
@@ -77,6 +85,8 @@ pub fn run() {
             commands::accessibility_trusted,
             commands::check_update,
             commands::install_update,
+            commands::sync_status,
+            commands::sync_set_passphrase,
         ])
         .run(tauri::generate_context!())
         .expect("error while running clipkeep");

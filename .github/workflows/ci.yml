@@ -42,8 +42,13 @@ jobs:
           workspaces: apps/desktop/src-tauri -> target
 
       - run: pnpm install --frozen-lockfile
+      # typecheck / test run in every workspace package (apps/desktop and packages/sync-relay).
       - run: pnpm typecheck
       - run: pnpm test
+      - name: sync-relay bundle check (no deploy)
+        if: runner.os == 'Linux'
+        working-directory: packages/sync-relay
+        run: pnpm exec wrangler deploy --dry-run --outdir ${{ runner.temp }}/relay-dist
       # generate_context! needs the built frontend (../dist) at compile time.
       - run: pnpm build
 

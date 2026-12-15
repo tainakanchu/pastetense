@@ -1,3 +1,5 @@
+import type { SyncStatus } from "./api";
+
 /** Collapse whitespace into single spaces and cut to `max` characters (code points). */
 export function truncatePreview(text: string, max = 120): string {
   const oneLine = text.replace(/\s+/g, " ").trim();
@@ -23,3 +25,21 @@ export function relativeTime(thenMs: number, nowMs: number = Date.now()): string
 
 export const isMac: boolean =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
+
+const TRANSPORT_LABEL = { folder: "フォルダ", relay: "リレー" } as const;
+
+/** One-line summary of the sync state for the settings screen. */
+export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now()): string {
+  if (!s) return "";
+  if (s.mode === "off") return "同期オフ";
+  if (s.error) return `エラー: ${s.error}`;
+  const parts = s.transports.map((t) => {
+    const label = TRANSPORT_LABEL[t.name];
+    if (t.error) return `${label}: ${t.error}`;
+    const state = t.name === "relay" ? (t.connected ? "接続中" : "未接続") : "有効";
+    const last = t.lastSyncAt ? `（最終同期 ${relativeTime(t.lastSyncAt, nowMs)}）` : "";
+    return `${label}: ${state}${last}`;
+  });
+  if (s.pending > 0) parts.push(`未送信 ${s.pending} 件`);
+  return parts.join(" / ");
+}

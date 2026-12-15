@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { relativeTime, truncatePreview } from "./format";
+import type { SyncStatus } from "./api";
+import { relativeTime, syncStatusLine, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -27,5 +28,42 @@ describe("relativeTime", () => {
   });
   it("falls back to a date for old items", () => {
     expect(relativeTime(now - 60 * 86_400_000, now)).toMatch(/^\d{4}\/\d{1,2}\/\d{1,2}$/);
+  });
+});
+
+describe("syncStatusLine", () => {
+  const now = Date.UTC(2026, 0, 31, 12, 0, 0);
+  const base: SyncStatus = {
+    mode: "both",
+    fingerprint: "abcd-1234",
+    keyStore: "keychain",
+    pending: 0,
+    transports: [],
+    error: null,
+  };
+  it("handles off / missing status", () => {
+    expect(syncStatusLine(null)).toBe("");
+    expect(syncStatusLine({ ...base, mode: "off" })).toBe("同期オフ");
+  });
+  it("shows a global error first", () => {
+    expect(syncStatusLine({ ...base, error: "同期パスフレーズが未設定です" }, now)).toBe(
+      "エラー: 同期パスフレーズが未設定です",
+    );
+  });
+  it("summarizes each transport", () => {
+    const s: SyncStatus = {
+      ...base,
+      pending: 3,
+      transports: [
+        { name: "folder", connected: true, lastSyncAt: now - 5 * 60_000, error: null },
+        { name: "relay", connected: false, lastSyncAt: null, error: "relay: disconnected" },
+      ],
+    };
+    expect(syncStatusLine(s, now)).toBe(
+      "フォルダ: 有効（最終同期 5分前） / リレー: relay: disconnected / 未送信 3 件",
+    );
+    expect(
+      syncStatusLine({ ...base, transports: [{ name: "relay", connected: true, lastSyncAt: null, error: null }] }, now),
+    ).toBe("リレー: 接続中");
   });
 });
