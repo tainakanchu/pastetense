@@ -119,6 +119,8 @@ export interface Backend {
   onPanelShown(cb: (view: PanelView) => void): Promise<UnlistenFn>;
   /** Fired by Rust when a copy was deliberately not recorded. */
   onHoleAdded(cb: (hole: Hole) => void): Promise<UnlistenFn>;
+  /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
+  suspendHotkey(suspend: boolean): Promise<void>;
   syncStatus(): Promise<SyncStatus>;
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase(passphrase: string): Promise<string>;
@@ -139,6 +141,7 @@ const tauriBackend: Backend = {
   onHistoryChanged: (cb) => listen("history-changed", () => cb()),
   onPanelShown: (cb) => listen<PanelView>("panel-shown", (e) => cb(e.payload)),
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
+  suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncSetPassphrase: (passphrase) => invoke<string>("sync_set_passphrase", { passphrase }),
 };
@@ -166,6 +169,7 @@ export const api = {
   accessibilityTrusted: (prompt: boolean) => backend().then((b) => b.accessibilityTrusted(prompt)),
   checkUpdate: () => backend().then((b) => b.checkUpdate()),
   installUpdate: () => backend().then((b) => b.installUpdate()),
+  suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),
   syncStatus: () => backend().then((b) => b.syncStatus()),
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase: (passphrase: string) => backend().then((b) => b.syncSetPassphrase(passphrase)),

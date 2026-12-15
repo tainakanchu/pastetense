@@ -84,6 +84,7 @@ pub fn run() {
             commands::clear_unpinned,
             commands::get_settings,
             commands::set_settings,
+            commands::suspend_hotkey,
             commands::hide_panel,
             commands::accessibility_trusted,
             commands::check_update,

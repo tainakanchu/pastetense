@@ -186,6 +186,7 @@ export const mockBackend: Backend = {
   onHistoryChanged: (cb) => on(listeners.history, cb as Listener<void>),
   onPanelShown: (cb) => on(listeners.shown, cb),
   onHoleAdded: (cb) => on(listeners.hole, cb),
+  suspendHotkey: () => delay(undefined),
   syncStatus: () => delay(syncStatus()),
   syncSetPassphrase: (passphrase) => {
     let h = 0;

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
+import { HotkeyField } from "./HotkeyField";
 import { SyncSection } from "./SyncSection";
 
 interface Props {
@@ -10,7 +11,7 @@ interface Props {
 
 export function SettingsView({ onBack, onCleared }: Props) {
   const [settings, setSettings] = useState<Settings | null>(null);
-  const [hotkey, setHotkey] = useState("");
+  const [hotkeyHint, setHotkeyHint] = useState<{ text: string; error: boolean } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
   const [busy, setBusy] = useState(false);
@@ -21,7 +22,6 @@ export function SettingsView({ onBack, onCleared }: Props) {
   useEffect(() => {
     void api.getSettings().then((s) => {
       setSettings(s);
-      setHotkey(s.hotkey);
     });
   }, []);
 
@@ -34,7 +34,6 @@ export function SettingsView({ onBack, onCleared }: Props) {
     try {
       const saved = await api.setSettings(next);
       setSettings(saved);
-      setHotkey(saved.hotkey);
       setMessage("保存しました");
     } catch (e) {
       setMessage(String(e));
@@ -69,23 +68,20 @@ export function SettingsView({ onBack, onCleared }: Props) {
         <div className="settings-body">
           <section className="group" aria-label="基本">
             <div className="field">
-              <label htmlFor="hotkey">ショートカット</label>
+              <span>
+                <span id="hotkey-label">ショートカット</span>
+                <span id="hotkey-hint" className={hotkeyHint?.error ? "field-hint error" : "field-hint"} role="status">
+                  {hotkeyHint?.text ?? "クリックして変更"}
+                </span>
+              </span>
               <span className="field-control">
-                <input
-                  id="hotkey"
-                  className="text-input mono"
-                  value={hotkey}
-                  spellCheck={false}
-                  onChange={(e) => setHotkey(e.target.value)}
-                  placeholder="CmdOrCtrl+Shift+V"
+                <HotkeyField
+                  value={settings.hotkey}
+                  labelId="hotkey-label"
+                  hintId="hotkey-hint"
+                  onHint={setHotkeyHint}
+                  onChange={(hotkey) => save({ ...settings, hotkey })}
                 />
-                <button
-                  className="button"
-                  disabled={hotkey === settings.hotkey}
-                  onClick={() => void save({ ...settings, hotkey })}
-                >
-                  適用
-                </button>
               </span>
             </div>
             <div className="field">

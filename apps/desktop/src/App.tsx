@@ -172,6 +172,8 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const onKeyDown = useCallback(
     async (e: KeyboardEvent) => {
       if (e.isComposing) return; // IME conversion in progress
+      // A shortcut is being recorded: every key belongs to the recorder.
+      if (e.target instanceof Element && e.target.closest("[data-key-capture]")) return;
       if (e.key === "Escape") {
         e.preventDefault();
         await api.hidePanel();

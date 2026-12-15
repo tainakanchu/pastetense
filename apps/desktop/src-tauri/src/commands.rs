@@ -158,6 +158,18 @@ pub fn set_settings(app: AppHandle, settings: Settings) -> CmdResult<Settings> {
     settings::apply(&app, settings)
 }
 
+/// While the settings screen records a new shortcut, the current global one is
+/// unregistered so pressing it reaches the recorder instead of toggling the panel.
+#[tauri::command]
+pub fn suspend_hotkey(app: AppHandle, state: State<'_, AppState>, suspend: bool) -> CmdResult<()> {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    if suspend {
+        return app.global_shortcut().unregister_all().map_err(err);
+    }
+    let hotkey = db::load_settings(&state.db()).map_err(err)?.hotkey;
+    settings::register_hotkey(&app, &hotkey, None)
+}
+
 #[tauri::command]
 pub fn hide_panel(app: AppHandle) {
     panel::hide(&app);
