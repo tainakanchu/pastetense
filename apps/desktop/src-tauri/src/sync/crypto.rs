@@ -1,7 +1,7 @@
 //! End-to-end encryption for sync.
 //!
 //! passphrase --Argon2id(fixed app salt)--> master (32 bytes)
-//! master --HKDF-SHA256--> group_id (room / folder name), enc_key, room_auth
+//! master --HKDF-SHA256--> group_id (relay room / Drive file prefix), enc_key, room_auth
 //!
 //! Each op is sealed with XChaCha20-Poly1305 (random 24-byte nonce). The
 //! envelope's sender and sequence number are bound as associated data so a
@@ -29,7 +29,7 @@ pub type Master = [u8; 32];
 
 #[derive(Clone)]
 pub struct Keys {
-    /// Hex; the only stable identifier the relay / folder sees.
+    /// Hex; the only stable identifier the relay / Drive sees.
     pub group_id: String,
     enc_key: [u8; 32],
     room_auth: [u8; 32],
@@ -136,45 +136,70 @@ impl Keys {
     }
 }
 
-/// Where the master key is kept.
+/// Where the master key (and the Google refresh token) is kept.
 ///
 /// macOS / Windows: OS keychain / Credential Manager (`keyring` crate).
-/// Other platforms (Linux is dev-only): returns `None` and the caller falls
-/// back to storing it in the local SQLite file.
+/// Other platforms (Linux is dev-only): returns `None` / `false` and the
+/// caller falls back to storing it in the local SQLite file.
 pub mod keystore {
     use super::Master;
 
+    const MASTER: &str = "sync-master-key";
+
     #[cfg(any(target_os = "macos", windows))]
-    fn entry() -> Result<keyring::Entry, String> {
-        keyring::Entry::new("dev.clipkeep.desktop", "sync-master-key").map_err(|e| e.to_string())
+    fn entry(account: &str) -> Result<keyring::Entry, String> {
+        keyring::Entry::new("dev.clipkeep.desktop", account).map_err(|e| e.to_string())
     }
 
     /// Ok(true) if stored in the OS keychain, Ok(false) if unsupported here.
     #[cfg(any(target_os = "macos", windows))]
-    pub fn save(master: &Master) -> Result<bool, String> {
-        entry()?
-            .set_password(&hex::encode(master))
+    pub fn save_secret(account: &str, value: &str) -> Result<bool, String> {
+        entry(account)?
+            .set_password(value)
             .map_err(|e| e.to_string())?;
         Ok(true)
     }
 
     #[cfg(any(target_os = "macos", windows))]
-    pub fn load() -> Result<Option<Master>, String> {
-        match entry()?.get_password() {
-            Ok(hex_key) => super::parse_master(&hex_key).map(Some),
+    pub fn load_secret(account: &str) -> Result<Option<String>, String> {
+        match entry(account)?.get_password() {
+            Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
             Err(e) => Err(e.to_string()),
         }
     }
 
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn delete_secret(account: &str) -> Result<(), String> {
+        match entry(account)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     #[cfg(not(any(target_os = "macos", windows)))]
-    pub fn save(_master: &Master) -> Result<bool, String> {
+    pub fn save_secret(_account: &str, _value: &str) -> Result<bool, String> {
         Ok(false)
     }
 
     #[cfg(not(any(target_os = "macos", windows)))]
-    pub fn load() -> Result<Option<Master>, String> {
+    pub fn load_secret(_account: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    #[cfg(not(any(target_os = "macos", windows)))]
+    pub fn delete_secret(_account: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn save(master: &Master) -> Result<bool, String> {
+        save_secret(MASTER, &hex::encode(master))
+    }
+
+    pub fn load() -> Result<Option<Master>, String> {
+        load_secret(MASTER)?
+            .map(|h| super::parse_master(&h))
+            .transpose()
     }
 }
 

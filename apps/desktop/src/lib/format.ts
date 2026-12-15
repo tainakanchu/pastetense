@@ -26,7 +26,15 @@ export function relativeTime(thenMs: number, nowMs: number = Date.now()): string
 export const isMac: boolean =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 
-const TRANSPORT_LABEL = { folder: "フォルダ", relay: "リレー" } as const;
+const TRANSPORT_LABEL = { gdrive: "Drive", relay: "リレー" } as const;
+
+/** Like `relativeTime`, but with seconds for the first minute ("12秒前"). */
+export function syncAgo(thenMs: number, nowMs: number = Date.now()): string {
+  const sec = Math.floor(Math.max(0, nowMs - thenMs) / 1000);
+  if (sec < 5) return "たった今";
+  if (sec < 60) return `${sec}秒前`;
+  return relativeTime(thenMs, nowMs);
+}
 
 /** One-line summary of the sync state for the settings screen. */
 export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now()): string {
@@ -36,20 +44,23 @@ export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now())
   const parts = s.transports.map((t) => {
     const label = TRANSPORT_LABEL[t.name];
     if (t.error) return `${label}: ${t.error}`;
-    const state = t.name === "relay" ? (t.connected ? "接続中" : "未接続") : "有効";
-    const last = t.lastSyncAt ? `（最終同期 ${relativeTime(t.lastSyncAt, nowMs)}）` : "";
-    return `${label}: ${state}${last}`;
+    const last = t.lastSyncAt ? `（最終 ${syncAgo(t.lastSyncAt, nowMs)}）` : "";
+    if (t.name === "gdrive") return `${label}: ${t.connected ? "同期済み" : "接続中…"}${last}`;
+    return `${label}: ${t.connected ? "接続中" : "未接続"}${last}`;
   });
   if (s.pending > 0) parts.push(`未送信 ${s.pending} 件`);
   return parts.join(" / ");
 }
+
+/** Transport error meaning "not signed in yet" (an expected state, not a failure). */
+export const LOGIN_REQUIRED = "ログインが必要です";
 
 export type SyncTone = "off" | "ok" | "idle" | "error";
 
 /** Colour of the status dot next to `syncStatusLine`. */
 export function syncStatusTone(s: SyncStatus | null): SyncTone {
   if (!s || s.mode === "off") return "off";
-  if (s.error || s.transports.some((t) => t.error)) return "error";
-  if (s.transports.length > 0 && s.transports.every((t) => t.name === "folder" || t.connected)) return "ok";
+  if (s.error || s.transports.some((t) => t.error && t.error !== LOGIN_REQUIRED)) return "error";
+  if (s.transports.length > 0 && s.transports.every((t) => t.connected)) return "ok";
   return "idle";
 }

@@ -7,23 +7,22 @@ interface Props {
   save: (next: Settings) => Promise<void>;
 }
 
-const MODES: { value: SyncMode; label: string }[] = [
-  { value: "off", label: "オフ" },
-  { value: "folder", label: "フォルダ" },
-  { value: "relay", label: "リレー" },
-  { value: "both", label: "両方" },
+const MODES: { value: SyncMode; label: string; drive: boolean }[] = [
+  { value: "off", label: "オフ", drive: false },
+  { value: "gdrive", label: "Drive", drive: true },
+  { value: "relay", label: "リレー", drive: false },
+  { value: "gdrive+relay", label: "Drive+リレー", drive: true },
 ];
 
 /** Sync settings (experimental). Same grouped-row design as the rest of settings. */
 export function SyncSection({ settings, save }: Props) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
   const [passphrase, setPassphrase] = useState("");
-  const [folder, setFolder] = useState(settings.syncFolder);
   const [relayUrl, setRelayUrl] = useState(settings.syncRelayUrl);
   const [busy, setBusy] = useState(false);
+  const [signingIn, setSigningIn] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
-  useEffect(() => setFolder(settings.syncFolder), [settings.syncFolder]);
   useEffect(() => setRelayUrl(settings.syncRelayUrl), [settings.syncRelayUrl]);
 
   useEffect(() => {
@@ -56,9 +55,36 @@ export function SyncSection({ settings, save }: Props) {
     }
   };
 
+  const login = async () => {
+    setSigningIn(true);
+    setMessage(null);
+    try {
+      await api.gdriveLogin();
+      setMessage("Google にログインしました");
+    } catch (e) {
+      setMessage(String(e));
+    } finally {
+      setSigningIn(false);
+      setStatus(await api.syncStatus().catch(() => null));
+    }
+  };
+
+  const logout = async () => {
+    setMessage(null);
+    try {
+      await api.gdriveLogout();
+    } catch (e) {
+      setMessage(String(e));
+    }
+    setStatus(await api.syncStatus().catch(() => null));
+  };
+
   const mode = settings.syncMode;
-  const showFolder = mode === "folder" || mode === "both";
-  const showRelay = mode === "relay" || mode === "both";
+  const showDrive = mode === "gdrive" || mode === "gdrive+relay";
+  const showRelay = mode === "relay" || mode === "gdrive+relay";
+  // Unknown until the first status arrives: don't flash the "unavailable" state.
+  const driveAvailable = status?.driveAvailable ?? true;
+  const loggedIn = Boolean(status?.driveLoggedIn);
   const hasKey = Boolean(status?.fingerprint);
   const tone = syncStatusTone(status);
   const line = syncStatusLine(status);
@@ -71,7 +97,10 @@ export function SyncSection({ settings, save }: Props) {
       </h2>
       <div className="group">
         <div className="field">
-          <span id="sync-mode-label">方式</span>
+          <span id="sync-mode-label">
+            方式
+            {!driveAvailable && <span className="field-hint">Drive 非対応のビルド</span>}
+          </span>
           <span className="segmented" role="radiogroup" aria-labelledby="sync-mode-label">
             {MODES.map((m) => (
               <button
@@ -79,6 +108,7 @@ export function SyncSection({ settings, save }: Props) {
                 type="button"
                 role="radio"
                 aria-checked={mode === m.value}
+                disabled={m.drive && !driveAvailable && mode !== m.value}
                 className={mode === m.value ? "segment on" : "segment"}
                 onClick={() => mode !== m.value && void save({ ...settings, syncMode: m.value })}
               >
@@ -87,6 +117,38 @@ export function SyncSection({ settings, save }: Props) {
             ))}
           </span>
         </div>
+
+        {showDrive && (
+          <div className="field">
+            <span>
+              Google ドライブ
+              <span className="field-hint">
+                {!driveAvailable
+                  ? "Google のクライアント ID なしでビルドされています"
+                  : signingIn
+                    ? "ブラウザでログインを続けてください…"
+                    : loggedIn
+                      ? "ログイン済み・アプリ専用領域に暗号文だけを保存"
+                      : "アプリ専用の領域だけを使います"}
+              </span>
+            </span>
+            <span className="field-control">
+              {signingIn ? (
+                <button className="button" onClick={() => void api.gdriveCancelLogin()}>
+                  キャンセル
+                </button>
+              ) : loggedIn ? (
+                <button className="button" onClick={() => void logout()}>
+                  ログアウト
+                </button>
+              ) : (
+                <button className="button primary" disabled={!driveAvailable} onClick={() => void login()}>
+                  Google でログイン
+                </button>
+              )}
+            </span>
+          </div>
+        )}
 
         <div className="field">
           <label htmlFor="sync-pass">
@@ -125,37 +187,11 @@ export function SyncSection({ settings, save }: Props) {
           </span>
         </div>
 
-        {showFolder && (
-          <div className="field stack">
-            <label htmlFor="sync-folder">
-              共有フォルダ
-              <span className="field-hint">Dropbox / iCloud Drive などのパス</span>
-            </label>
-            <span className="field-control wide">
-              <input
-                id="sync-folder"
-                className="text-input mono grow"
-                value={folder}
-                spellCheck={false}
-                onChange={(e) => setFolder(e.target.value)}
-                placeholder="/Users/me/Dropbox/clipkeep"
-              />
-              <button
-                className="button"
-                disabled={folder === settings.syncFolder}
-                onClick={() => void save({ ...settings, syncFolder: folder })}
-              >
-                適用
-              </button>
-            </span>
-          </div>
-        )}
-
         {showRelay && (
           <div className="field stack">
             <label htmlFor="sync-relay">
               リレー URL
-              <span className="field-hint">即時同期。中身は端末側で暗号化されます</span>
+              <span className="field-hint">即時同期（任意）。中身は端末側で暗号化されます</span>
             </label>
             <span className="field-control wide">
               <input

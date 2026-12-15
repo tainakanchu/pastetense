@@ -176,6 +176,55 @@ pub async fn sync_set_passphrase(
     Ok(fingerprint)
 }
 
+/// Google sign-in (system browser + loopback redirect). Resolves once signed
+/// in, cancelled (`gdrive_cancel_login`) or timed out (5 min).
+#[tauri::command]
+pub async fn gdrive_login(app: AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let client = sync::oauth::client().ok_or("このビルドでは Google Drive を使えません")?;
+    let cancel = state.sync.begin_login();
+    let flow = sync::oauth::LoginFlow::start(client).await?;
+    app.opener()
+        .open_url(&flow.auth_url, None::<&str>)
+        .map_err(|e| format!("ブラウザを開けません: {e}"))?;
+    let code = flow
+        .wait(async {
+            let _ = cancel.await;
+        })
+        .await?;
+    let http = sync::http::ReqwestHttp::new()?;
+    let tokens = sync::oauth::exchange(&http, client, &flow, &code).await?;
+    let refresh = tokens.refresh_token.unwrap_or_default();
+    state.sync.finish_login(&refresh)?;
+    let settings = db::load_settings(&state.db()).map_err(err)?;
+    state
+        .sync
+        .restart(&sync::SyncConfig::from_settings(&settings));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn gdrive_cancel_login(state: State<'_, AppState>) {
+    state.sync.cancel_login();
+}
+
+/// Forget the Google sign-in and revoke the token (best effort).
+#[tauri::command]
+pub async fn gdrive_logout(state: State<'_, AppState>) -> CmdResult<()> {
+    let token = state.sync.logout_drive()?;
+    let settings = db::load_settings(&state.db()).map_err(err)?;
+    state
+        .sync
+        .restart(&sync::SyncConfig::from_settings(&settings));
+    if let Some(token) = token {
+        let http = sync::http::ReqwestHttp::new()?;
+        if let Err(e) = sync::oauth::revoke(&http, &token).await {
+            eprintln!("clipkeep: revoke: {e}");
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
     db::load_settings(&state.db()).map_err(err)

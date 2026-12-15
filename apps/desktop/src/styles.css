@@ -757,7 +757,8 @@ kbd {
   font-size: 12px;
   cursor: default;
 }
-.segment:hover:not(.on) { color: var(--text); }
+.segment:hover:not(.on):not(:disabled) { color: var(--text); }
+.segment:disabled { opacity: 0.4; }
 .segment.on {
   background: var(--button-bg);
   color: var(--text);

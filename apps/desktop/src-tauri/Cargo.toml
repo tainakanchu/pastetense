@@ -20,12 +20,14 @@ tauri-plugin-global-shortcut = "2.4"
 tauri-plugin-autostart = "2.7"
 tauri-plugin-updater = "2.14"
 tauri-plugin-single-instance = "2.5"
+# Opens the Google sign-in page in the system browser.
+tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 arboard = { version = "3.6", default-features = false }
 enigo = "0.6"
-tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt"] }
+tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt", "net", "io-util"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
 argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 hkdf = "0.13.0"
@@ -35,6 +37,10 @@ base64 = "0.23.1"
 hex = "0.4.3"
 getrandom = "0.4.4"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+# Google Drive sync. Same reqwest / rustls (ring) the updater already uses: no second TLS stack.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+url = "2.5"
 # Held secrets (in memory only) are wiped when dropped.
 zeroize = "1.9"
 

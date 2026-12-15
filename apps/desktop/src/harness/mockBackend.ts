@@ -111,21 +111,33 @@ let settings: Settings = {
   maxItems: 1000,
   paused: false,
   launchAtLogin: true,
-  syncMode: "both",
-  syncFolder: "/Users/me/Library/CloudStorage/Dropbox/clipkeep",
+  syncMode: scenario === "settings-relay" ? "gdrive+relay" : scenario === "settings-nodrive" ? "relay" : "gdrive",
   syncRelayUrl: "wss://clipkeep-relay.example.workers.dev",
   secretHold: scenario === "plug",
   secretHoldSecs: HOLD_SECS,
 };
 let fingerprint: string | null = "7f3a-c21e";
+// `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.
+const driveAvailable = scenario !== "settings-nodrive";
+let driveLoggedIn = driveAvailable && scenario !== "settings-login";
+let cancelLogin: (() => void) | null = null;
 
 function syncStatus(): SyncStatus {
   const mode = settings.syncMode;
   const transports: SyncStatus["transports"] = [];
   const now = Date.now();
-  if (mode === "folder" || mode === "both")
-    transports.push({ name: "folder", connected: true, lastSyncAt: now - 2 * MIN, error: null });
-  if (mode === "relay" || mode === "both")
+  if (mode === "gdrive" || mode === "gdrive+relay")
+    transports.push(
+      driveLoggedIn
+        ? { name: "gdrive", connected: true, lastSyncAt: now - 12_000, error: null }
+        : {
+            name: "gdrive",
+            connected: false,
+            lastSyncAt: null,
+            error: driveAvailable ? "ログインが必要です" : "このビルドでは Google Drive を使えません",
+          },
+    );
+  if (mode === "relay" || mode === "gdrive+relay")
     transports.push({ name: "relay", connected: true, lastSyncAt: now - 4_000, error: null });
   return {
     mode,
@@ -134,6 +146,8 @@ function syncStatus(): SyncStatus {
     pending: 0,
     transports,
     error: mode !== "off" && !fingerprint ? "同期パスフレーズが未設定です" : null,
+    driveAvailable,
+    driveLoggedIn,
   };
 }
 let axTrusted = scenario !== "noax";
@@ -231,6 +245,28 @@ export const mockBackend: Backend = {
     const hex = h.toString(16).padStart(8, "0");
     fingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
     return delay(fingerprint, 500);
+  },
+  gdriveLogin: () =>
+    new Promise<void>((resolve, reject) => {
+      // Simulates the browser round trip.
+      const timer = setTimeout(() => {
+        driveLoggedIn = true;
+        cancelLogin = null;
+        resolve();
+      }, 2500);
+      cancelLogin = () => {
+        clearTimeout(timer);
+        reject("ログインを中止しました");
+      };
+    }),
+  gdriveCancelLogin: () => {
+    cancelLogin?.();
+    cancelLogin = null;
+    return delay(undefined);
+  },
+  gdriveLogout: () => {
+    driveLoggedIn = false;
+    return delay(undefined);
   },
 };
 

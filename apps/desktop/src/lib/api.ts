@@ -78,7 +78,7 @@ export interface Settings {
   paused: boolean;
   launchAtLogin: boolean;
   syncMode: SyncMode;
-  syncFolder: string;
+  /** Only used when the relay is part of `syncMode`. */
   syncRelayUrl: string;
   /** Keep concealed copies in memory on this device for a while (default false). */
   secretHold: boolean;
@@ -86,10 +86,11 @@ export interface Settings {
   secretHoldSecs: number;
 }
 
-export type SyncMode = "off" | "folder" | "relay" | "both";
+/** Google Drive (app-private folder) is the default; the relay adds instant sync. */
+export type SyncMode = "off" | "gdrive" | "relay" | "gdrive+relay";
 
 export interface TransportStatus {
-  name: "folder" | "relay";
+  name: "gdrive" | "relay";
   connected: boolean;
   lastSyncAt: number | null;
   error: string | null;
@@ -103,6 +104,10 @@ export interface SyncStatus {
   pending: number;
   transports: TransportStatus[];
   error: string | null;
+  /** This build has a Google OAuth client built in (else Drive is unavailable). */
+  driveAvailable: boolean;
+  /** Signed in to Google (a refresh token is stored on this device). */
+  driveLoggedIn: boolean;
 }
 
 export type PasteMode = "paste" | "copy";
@@ -145,6 +150,11 @@ export interface Backend {
   syncStatus(): Promise<SyncStatus>;
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase(passphrase: string): Promise<string>;
+  /** Opens the system browser; resolves once signed in. Rejects on cancel / timeout (5 min). */
+  gdriveLogin(): Promise<void>;
+  gdriveCancelLogin(): Promise<void>;
+  /** Forgets the token on this device and revokes it at Google. */
+  gdriveLogout(): Promise<void>;
 }
 
 const tauriBackend: Backend = {
@@ -166,6 +176,9 @@ const tauriBackend: Backend = {
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncSetPassphrase: (passphrase) => invoke<string>("sync_set_passphrase", { passphrase }),
+  gdriveLogin: () => invoke<void>("gdrive_login"),
+  gdriveCancelLogin: () => invoke<void>("gdrive_cancel_login"),
+  gdriveLogout: () => invoke<void>("gdrive_logout"),
 };
 
 export const inTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -196,6 +209,9 @@ export const api = {
   syncStatus: () => backend().then((b) => b.syncStatus()),
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase: (passphrase: string) => backend().then((b) => b.syncSetPassphrase(passphrase)),
+  gdriveLogin: () => backend().then((b) => b.gdriveLogin()),
+  gdriveCancelLogin: () => backend().then((b) => b.gdriveCancelLogin()),
+  gdriveLogout: () => backend().then((b) => b.gdriveLogout()),
 };
 
 export const events = {

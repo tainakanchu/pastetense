@@ -332,6 +332,16 @@ pub fn queue_snapshot(conn: &Connection) -> Result<usize> {
     Ok(n)
 }
 
+/// `queue_snapshot`, returning the outbox seqs it used (`None` if nothing was queued).
+pub fn queue_snapshot_range(conn: &Connection) -> Result<Option<(u64, u64)>> {
+    let n = queue_snapshot(conn)? as u64;
+    if n == 0 {
+        return Ok(None);
+    }
+    let head = outbox_head(conn)?;
+    Ok(Some((head + 1 - n, head)))
+}
+
 // ---------------------------------------------------------------- remote ops
 
 /// Merge a remote op and update the visible history. Returns true if the
@@ -460,7 +470,6 @@ pub fn trimmed(conn: &Connection) -> Result<u64> {
     meta_u64(conn, "trimmed")
 }
 
-#[cfg(test)]
 pub fn outbox_head(conn: &Connection) -> Result<u64> {
     let max: Option<i64> = conn.query_row("SELECT max(seq) FROM sync_outbox", [], |r| r.get(0))?;
     Ok(max.map_or(0, |v| v as u64))

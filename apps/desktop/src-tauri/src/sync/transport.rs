@@ -1,10 +1,11 @@
 //! Transport abstraction: moves opaque encrypted envelopes between devices.
 
 use std::future::Future;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// One sealed op. Everything a server / shared folder ever sees.
+/// One sealed op. Everything the relay / Google Drive ever sees.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
     /// Sender device id.
@@ -23,8 +24,10 @@ pub struct Incoming {
     pub checkpoint: Option<String>,
     /// Peers asked everyone to re-send full state (relay retention was exceeded).
     pub resync_requested: bool,
-    /// Transport (re)connected: a good moment to retry pending pushes.
+    /// Transport (re)connected / reached its server: a good moment to retry pending pushes.
     pub connected: bool,
+    /// A full poll completed (polling transports): counts as "last synced".
+    pub synced: bool,
 }
 
 pub trait Transport: Send + 'static {
@@ -34,6 +37,15 @@ pub trait Transport: Send + 'static {
     /// Durably hand over envelopes. On `Ok`, all of them are stored remotely.
     fn push(&mut self, envelopes: Vec<Envelope>)
         -> impl Future<Output = Result<(), String>> + Send;
+
+    /// Wait this long after a local change before pushing (coalesces bursts).
+    fn push_debounce(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// The engine queued a full-state snapshot as outbox seqs `first..=last`
+    /// (after `Incoming::resync_requested`, or at start). `None`: nothing to send.
+    fn snapshot_queued(&mut self, _range: Option<(u64, u64)>) {}
 
     /// Wait for the next incoming batch. Must be cancel-safe (used in `select!`).
     fn recv(&mut self) -> impl Future<Output = Result<Incoming, String>> + Send;

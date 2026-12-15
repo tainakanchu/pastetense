@@ -38,6 +38,7 @@ pub fn run() {
             None,
         ))
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -95,6 +96,9 @@ pub fn run() {
             commands::install_update,
             commands::sync_status,
             commands::sync_set_passphrase,
+            commands::gdrive_login,
+            commands::gdrive_cancel_login,
+            commands::gdrive_logout,
         ])
         .build(tauri::generate_context!())
         .expect("error while building clipkeep")

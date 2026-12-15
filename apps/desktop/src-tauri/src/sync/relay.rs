@@ -292,7 +292,7 @@ impl RelayTransport {
                     envelopes,
                     checkpoint: self.checkpoint_string(),
                     resync_requested,
-                    connected: false,
+                    ..Default::default()
                 })
             }
             ServerMsg::Resync { at } => {

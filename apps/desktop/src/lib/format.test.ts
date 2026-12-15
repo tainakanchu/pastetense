@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStatus } from "./api";
-import { relativeTime, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
+import { relativeTime, syncAgo, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -34,12 +34,14 @@ describe("relativeTime", () => {
 describe("syncStatusLine", () => {
   const now = Date.UTC(2026, 0, 31, 12, 0, 0);
   const base: SyncStatus = {
-    mode: "both",
+    mode: "gdrive+relay",
     fingerprint: "abcd-1234",
     keyStore: "keychain",
     pending: 0,
     transports: [],
     error: null,
+    driveAvailable: true,
+    driveLoggedIn: true,
   };
   it("handles off / missing status", () => {
     expect(syncStatusLine(null)).toBe("");
@@ -55,13 +57,22 @@ describe("syncStatusLine", () => {
       ...base,
       pending: 3,
       transports: [
-        { name: "folder", connected: true, lastSyncAt: now - 5 * 60_000, error: null },
+        { name: "gdrive", connected: true, lastSyncAt: now - 12_000, error: null },
         { name: "relay", connected: false, lastSyncAt: null, error: "relay: disconnected" },
       ],
     };
     expect(syncStatusLine(s, now)).toBe(
-      "フォルダ: 有効（最終同期 5分前） / リレー: relay: disconnected / 未送信 3 件",
+      "Drive: 同期済み（最終 12秒前） / リレー: relay: disconnected / 未送信 3 件",
     );
+    expect(
+      syncStatusLine(
+        { ...base, transports: [{ name: "gdrive", connected: false, lastSyncAt: null, error: "ログインが必要です" }] },
+        now,
+      ),
+    ).toBe("Drive: ログインが必要です");
+    expect(
+      syncStatusLine({ ...base, transports: [{ name: "gdrive", connected: false, lastSyncAt: null, error: null }] }, now),
+    ).toBe("Drive: 接続中…");
     expect(
       syncStatusLine({ ...base, transports: [{ name: "relay", connected: true, lastSyncAt: null, error: null }] }, now),
     ).toBe("リレー: 接続中");
@@ -69,12 +80,33 @@ describe("syncStatusLine", () => {
 });
 
 describe("syncStatusTone", () => {
-  const base: SyncStatus = { mode: "both", fingerprint: "x", keyStore: "keychain", pending: 0, transports: [], error: null };
+  const base: SyncStatus = {
+    mode: "gdrive+relay",
+    fingerprint: "x",
+    keyStore: "keychain",
+    pending: 0,
+    transports: [],
+    error: null,
+    driveAvailable: true,
+    driveLoggedIn: true,
+  };
   it("maps states to tones", () => {
     expect(syncStatusTone(null)).toBe("off");
     expect(syncStatusTone({ ...base, mode: "off" })).toBe("off");
     expect(syncStatusTone({ ...base, error: "e" })).toBe("error");
     expect(syncStatusTone({ ...base, transports: [{ name: "relay", connected: true, lastSyncAt: null, error: null }] })).toBe("ok");
     expect(syncStatusTone({ ...base, transports: [{ name: "relay", connected: false, lastSyncAt: null, error: null }] })).toBe("idle");
+    expect(syncStatusTone({ ...base, transports: [{ name: "gdrive", connected: false, lastSyncAt: null, error: null }] })).toBe("idle");
+    const signedOut = { name: "gdrive", connected: false, lastSyncAt: null, error: "ログインが必要です" } as const;
+    expect(syncStatusTone({ ...base, transports: [signedOut] })).toBe("idle");
+  });
+});
+
+describe("syncAgo", () => {
+  const now = Date.UTC(2026, 0, 31, 12, 0, 0);
+  it("uses seconds in the first minute", () => {
+    expect(syncAgo(now - 2_000, now)).toBe("たった今");
+    expect(syncAgo(now - 12_000, now)).toBe("12秒前");
+    expect(syncAgo(now - 5 * 60_000, now)).toBe("5分前");
   });
 });

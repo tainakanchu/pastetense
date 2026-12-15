@@ -45,7 +45,6 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     let prev = db::load_settings(&state.db()).map_err(|e| e.to_string())?;
 
     next.hotkey = next.hotkey.trim().to_string();
-    next.sync_folder = next.sync_folder.trim().to_string();
     next.sync_relay_url = next.sync_relay_url.trim().to_string();
     next.max_items = next.max_items.clamp(MIN_ITEMS, MAX_ITEMS);
     next.secret_hold_secs = hold::clamp_secs(next.secret_hold_secs);

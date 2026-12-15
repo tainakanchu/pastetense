@@ -4,6 +4,7 @@
  * Loaded only outside Tauri; excluded from `tauri build` (see main.tsx).
  *
  *   ?scenario=default|empty|search|settings|noax|live   (&q=… for search)
+ *   settings variants: settings-relay (Drive+relay), settings-login (signed out), settings-nodrive
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
  *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__clipkeepMock
  *                    .addHeldHole(secs) / .clearHeld() for more plugs, expiry, lock
@@ -89,7 +90,7 @@ function Desktop() {
 }
 
 function Harness() {
-  const initialView = scenario === "settings" ? "settings" : "list";
+  const initialView = scenario.startsWith("settings") ? "settings" : "list";
   const initialQuery = scenario === "search" ? (params.get("q") ?? "co") : "";
   return (
     <>
