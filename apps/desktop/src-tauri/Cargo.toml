@@ -26,6 +26,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
 arboard = { version = "3.6", default-features = false }
+# Image history: PNG only (decode, encode, thumbnails). Tauri already builds this
+# exact crate with the same feature, so it adds no new crates.
+image = { version = "0.25", default-features = false, features = ["png"] }
 enigo = "0.6"
 tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt", "net", "io-util"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
@@ -46,10 +49,10 @@ zeroize = "1.9"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue", "NSNotification", "NSDistributedNotificationCenter", "NSOperation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue", "NSData", "NSNotification", "NSDistributedNotificationCenter", "NSOperation"] }
 # Screen lock / sleep observers (clear held secrets).
 block2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSRunningApplication", "NSWorkspace"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSPasteboardItem", "NSBitmapImageRep", "NSImageRep", "NSRunningApplication", "NSWorkspace"] }
 keyring = { version = "3", features = ["apple-native"] }
 # Non-activating NSPanel for the popup (shows over fullscreen apps, keeps the target app active).
 tauri-nspanel = "2.1.1"
@@ -57,6 +60,9 @@ tauri-nspanel = "2.1.1"
 tray-icon = { version = "0.27", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# Images: arboard reads PNG / CF_DIBV5 and writes both (macOS uses AppKit directly,
+# see platform/macos.rs, which avoids arboard's TIFF decoder).
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 keyring = { version = "3", features = ["windows-native"] }
 windows = { version = "0.61", features = [
   "Win32_Foundation",
@@ -67,6 +73,10 @@ windows = { version = "0.61", features = [
   "Win32_System_RemoteDesktop",
   "Win32_UI_WindowsAndMessaging",
 ] }
+
+[target.'cfg(not(any(target_os = "macos", windows)))'.dependencies]
+# Linux (development only): images through arboard (X11 / image/png).
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 [profile.release]
 codegen-units = 1

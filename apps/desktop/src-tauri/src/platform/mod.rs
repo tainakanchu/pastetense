@@ -4,6 +4,9 @@
 //! - `clipboard_marker()`: whether the source app marked the copy as password/transient/excluded
 //!   (see `markers` for which of those may be held in memory)
 //! - `write_concealed(text)`: put text on the clipboard with the same "do not record" markers
+//! - `has_image()`: cheap check (type list only) whether the clipboard may hold an image
+//! - `read_image()`: the clipboard image, preferably as the source's own PNG (no decode here)
+//! - `write_image(png)`: put an image on the clipboard
 //! - `watch_lock_and_sleep(cb)`: call `cb` when the screen locks or the machine goes to sleep
 //! - `frontmost_app()` / `restore_app()`: remember and re-activate the app that had focus
 //! - `accessibility_trusted(prompt)`: whether we may send synthetic key events
@@ -13,6 +16,40 @@ pub use markers::Marker;
 
 /// Called from OS notification threads.
 pub type SessionCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(not(target_os = "macos"))]
+use crate::images::{self, ClipImage};
+
+/// arboard's image support (Windows DIB, Linux). macOS uses AppKit directly.
+#[cfg(not(target_os = "macos"))]
+fn arboard_read_image() -> Option<ClipImage> {
+    let img = arboard::Clipboard::new().ok()?.get_image().ok()?;
+    let (Ok(width), Ok(height)) = (u32::try_from(img.width), u32::try_from(img.height)) else {
+        return Some(ClipImage::TooLarge);
+    };
+    if !images::within_limits(width, height) {
+        return Some(ClipImage::TooLarge);
+    }
+    Some(ClipImage::Rgba {
+        width,
+        height,
+        bytes: img.bytes.into_owned(),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn arboard_write_image(png: &[u8]) -> Result<(), String> {
+    let rgba = images::decode_for_paste(png)?;
+    let (width, height) = rgba.dimensions();
+    let data = arboard::ImageData {
+        width: width as usize,
+        height: height as usize,
+        bytes: rgba.into_raw().into(),
+    };
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.set_image(data))
+        .map_err(|e| e.to_string())
+}
 
 #[cfg(target_os = "macos")]
 mod macos;

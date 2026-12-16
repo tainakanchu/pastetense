@@ -1,4 +1,4 @@
-import type { SyncStatus } from "./api";
+import type { ImageInfo, SyncStatus } from "./api";
 
 /** Collapse whitespace into single spaces and cut to `max` characters (code points). */
 export function truncatePreview(text: string, max = 120): string {
@@ -63,4 +63,43 @@ export function syncStatusTone(s: SyncStatus | null): SyncTone {
   if (s.error || s.transports.some((t) => t.error && t.error !== LOGIN_REQUIRED)) return "error";
   if (s.transports.length > 0 && s.transports.every((t) => t.connected)) return "ok";
   return "idle";
+}
+
+/** "820 B", "245 KB", "1.2 MB" (1 KB = 1024 B; one decimal below 10). */
+export function formatBytes(n: number): string {
+  if (!(n >= 0)) return "";
+  if (n < 1024) return `${Math.round(n)} B`;
+  const units = ["KB", "MB", "GB"];
+  let v = n / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  const digits = v < 10 && u > 0 ? 1 : 0;
+  // Never show "1024 KB": round first, then step up if it reached the next unit.
+  let shown = Number(v.toFixed(digits));
+  if (shown >= 1024 && u < units.length - 1) {
+    shown = Number((shown / 1024).toFixed(1));
+    u++;
+  }
+  return `${shown} ${units[u]}`;
+}
+
+/** e.g. "画像 1280×720 · 245 KB". */
+export function imageLabel(image: Pick<ImageInfo, "width" | "height" | "bytes">): string {
+  return `画像 ${image.width}×${image.height} · ${formatBytes(image.bytes)}`;
+}
+
+/**
+ * Display size of an image scaled to fit `maxW` × `maxH` (keeps the aspect,
+ * never upscales, at least 4 px a side), rounded to whole CSS pixels.
+ */
+export function fitBox(width: number, height: number, maxW: number, maxH: number): { width: number; height: number } {
+  if (!(width > 0 && height > 0)) return { width: maxH, height: maxH };
+  const scale = Math.min(maxW / width, maxH / height, 1);
+  return {
+    width: Math.max(4, Math.round(width * scale)),
+    height: Math.max(4, Math.round(height * scale)),
+  };
 }

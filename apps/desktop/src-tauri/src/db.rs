@@ -18,11 +18,51 @@ const MIN_FTS_CHARS: usize = 3;
 #[serde(rename_all = "camelCase")]
 pub struct Item {
     pub id: i64,
+    /// Empty for images.
     pub preview: String,
     pub created_at: i64,
     pub last_used_at: i64,
     pub pinned: bool,
+    /// 0 for images.
     pub char_count: i64,
+    pub content_type: ContentType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageInfo>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ContentType {
+    Text,
+    Image,
+}
+
+/// What the list shows for an image item. The full image is only read when pasting.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageInfo {
+    pub width: u32,
+    pub height: u32,
+    /// Size of the stored PNG.
+    pub bytes: i64,
+    pub thumb_url: String,
+}
+
+/// A stored image (see `crate::images`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewImage<'a> {
+    pub key: &'a str,
+    pub hash: i64,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: i64,
+}
+
+/// What `paste_item` writes back to the clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    Text(String),
+    Image { key: String },
 }
 
 /// Why a clipboard copy was deliberately not recorded (see `lib/api.ts`).
@@ -31,7 +71,8 @@ pub struct Item {
 pub enum HoleReason {
     /// The source app marked the copy as concealed / transient / auto-generated.
     Concealed,
-    /// Text larger than `MAX_TEXT_BYTES`.
+    /// Text larger than `MAX_TEXT_BYTES`, or an image over `images::MAX_SIDE` /
+    /// `images::MAX_RGBA_BYTES`.
     TooLarge,
     /// Whitespace-only text.
     Blank,
@@ -91,6 +132,8 @@ pub struct Settings {
     /// Keep concealed copies in memory for a while so they can be pasted (off by default).
     pub secret_hold: bool,
     pub secret_hold_secs: u32,
+    /// Record image copies too (default on).
+    pub record_images: bool,
 }
 
 impl Default for Settings {
@@ -104,6 +147,7 @@ impl Default for Settings {
             sync_relay_url: String::new(),
             secret_hold: false,
             secret_hold_secs: crate::hold::DEFAULT_SECS,
+            record_images: true,
         }
     }
 }
@@ -175,7 +219,36 @@ fn init(conn: Connection) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(crate::sync::store::SCHEMA)?;
+    migrate(&conn)?;
     Ok(conn)
+}
+
+/// Image columns (added after v0.1 shipped text-only), and the trash table
+/// that tells `ImageStore::sweep` which files lost their row.
+fn migrate(conn: &Connection) -> rusqlite::Result<()> {
+    let has_kind: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('items') WHERE name = 'kind'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_kind {
+        conn.execute_batch(
+            "BEGIN;
+             ALTER TABLE items ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+             ALTER TABLE items ADD COLUMN image_key TEXT;
+             ALTER TABLE items ADD COLUMN width INTEGER;
+             ALTER TABLE items ADD COLUMN height INTEGER;
+             ALTER TABLE items ADD COLUMN bytes INTEGER;
+             COMMIT;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS image_trash (key TEXT PRIMARY KEY);
+         CREATE TRIGGER IF NOT EXISTS items_image_ad AFTER DELETE ON items
+         WHEN old.image_key IS NOT NULL BEGIN
+             INSERT OR IGNORE INTO image_trash (key) VALUES (old.image_key);
+         END;",
+    )
 }
 
 /// Stable 64-bit FNV-1a hash (std's hasher is not guaranteed stable across releases).
@@ -205,6 +278,30 @@ pub fn save(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> 
         "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
          VALUES (?1, ?2, ?3, ?3, 0, ?4)",
         params![text, hash, now, text.chars().count() as i64],
+    )?;
+    Ok(Saved::Inserted(conn.last_insert_rowid()))
+}
+
+/// Bump an image that is already stored (same pixels). Returns its row id.
+pub fn bump_image(conn: &Connection, hash: i64, now: i64) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "UPDATE items SET last_used_at = ?1 WHERE hash = ?2 AND kind = 'image' RETURNING id",
+        params![now, hash],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Store an image item (files are already written), or bump it if it exists.
+pub fn save_image(conn: &Connection, img: &NewImage<'_>, now: i64) -> rusqlite::Result<Saved> {
+    if let Some(id) = bump_image(conn, img.hash, now)? {
+        return Ok(Saved::Bumped(id));
+    }
+    conn.execute(
+        "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count,
+                            kind, image_key, width, height, bytes)
+         VALUES ('', ?1, ?2, ?2, 0, 0, 'image', ?3, ?4, ?5, ?6)",
+        params![img.hash, now, img.key, img.width, img.height, img.bytes],
     )?;
     Ok(Saved::Inserted(conn.last_insert_rowid()))
 }
@@ -291,7 +388,7 @@ fn holes(conn: &Connection, limit: u32) -> rusqlite::Result<Vec<Hole>> {
 ///
 /// - empty query: pinned items first, then unpinned items and holes merged
 ///   newest first (`last_used_at` / `at`); `limit` caps the total.
-/// - otherwise: matching items only (holes are never search results).
+/// - otherwise: matching text items only (holes and images are never search results).
 pub fn list_entries(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<Entry>> {
     let items = list(conn, query, limit)?;
     if !query.trim().is_empty() {
@@ -346,7 +443,8 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
 
     let mut sql = format!(
         "SELECT items.id, substr(items.content, 1, {PREVIEW_CHARS}), items.created_at,
-                items.last_used_at, items.pinned, items.char_count
+                items.last_used_at, items.pinned, items.char_count,
+                items.kind, items.image_key, items.width, items.height, items.bytes
          FROM items"
     );
     let mut args: Vec<String> = Vec::new();
@@ -355,6 +453,9 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
     } else {
         sql.push_str(" JOIN items_fts ON items_fts.rowid = items.id WHERE items_fts MATCH ?");
         args.push(fts_terms.join(" AND "));
+    }
+    if !(fts_terms.is_empty() && like_terms.is_empty()) {
+        sql.push_str(" AND items.kind = 'text'");
     }
     for like in like_terms {
         sql.push_str(" AND items.content LIKE ? ESCAPE '\\'");
@@ -365,6 +466,17 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), |r| {
+        let kind: String = r.get(6)?;
+        let key: Option<String> = r.get(7)?;
+        let image = match (kind.as_str(), key) {
+            ("image", Some(key)) => Some(ImageInfo {
+                width: r.get::<_, Option<u32>>(8)?.unwrap_or(0),
+                height: r.get::<_, Option<u32>>(9)?.unwrap_or(0),
+                bytes: r.get::<_, Option<i64>>(10)?.unwrap_or(0),
+                thumb_url: crate::images::thumb_url(&key),
+            }),
+            _ => None,
+        };
         Ok(Item {
             id: r.get(0)?,
             preview: r.get(1)?,
@@ -372,15 +484,40 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
             last_used_at: r.get(3)?,
             pinned: r.get(4)?,
             char_count: r.get(5)?,
+            content_type: if image.is_some() {
+                ContentType::Image
+            } else {
+                ContentType::Text
+            },
+            image,
         })
     })?;
     rows.collect()
 }
 
+/// Full text of a text item (`None` for images and missing rows).
 pub fn content(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT content FROM items WHERE id = ?1", [id], |r| {
-        r.get(0)
-    })
+    conn.query_row(
+        "SELECT content FROM items WHERE id = ?1 AND kind = 'text'",
+        [id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// What pasting item `id` puts on the clipboard.
+pub fn payload(conn: &Connection, id: i64) -> rusqlite::Result<Option<Payload>> {
+    conn.query_row(
+        "SELECT kind, content, image_key FROM items WHERE id = ?1",
+        [id],
+        |r| {
+            let kind: String = r.get(0)?;
+            Ok(match (kind.as_str(), r.get::<_, Option<String>>(2)?) {
+                ("image", Some(key)) => Payload::Image { key },
+                _ => Payload::Text(r.get(1)?),
+            })
+        },
+    )
     .optional()
 }
 
@@ -430,6 +567,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "secret_hold_secs" => {
                 s.secret_hold_secs = v.parse().unwrap_or(s.secret_hold_secs);
             }
+            "record_images" => s.record_images = v == "1",
             _ => {}
         }
     }
@@ -447,6 +585,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("sync_relay_url", s.sync_relay_url.clone()),
         ("secret_hold", flag(s.secret_hold)),
         ("secret_hold_secs", s.secret_hold_secs.to_string()),
+        ("record_images", flag(s.record_images)),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -599,6 +738,7 @@ mod tests {
             sync_relay_url: "wss://r.example".into(),
             secret_hold: true,
             secret_hold_secs: 30,
+            record_images: false,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
@@ -743,6 +883,64 @@ mod tests {
         record_hole(&c, HoleReason::Concealed, 3).unwrap();
         assert_eq!(clear_unpinned(&c).unwrap(), 1);
         assert_eq!(kinds(&list_entries(&c, "", 10).unwrap()), ["i:keep"]);
+    }
+
+    #[test]
+    fn migrates_a_text_only_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite3");
+        {
+            // Schema as shipped before images.
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute(
+                "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
+                 VALUES ('old text', ?1, 1, 1, 0, 8)",
+                [hash_text("old text")],
+            )
+            .unwrap();
+        }
+        let c = open(&path).unwrap();
+        let items = list(&c, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].content_type, ContentType::Text);
+        assert_eq!(items[0].image, None);
+        assert_eq!(list(&c, "old", 10).unwrap().len(), 1, "FTS still works");
+        drop(c);
+        // Opening again is a no-op.
+        open(&path).unwrap();
+    }
+
+    #[test]
+    fn image_items_serialize_with_content_type() {
+        let c = open_in_memory().unwrap();
+        save(&c, "t", 1).unwrap();
+        let key = "00112233445566778899aabbccddeeff";
+        let img = NewImage {
+            key,
+            hash: 42,
+            width: 1280,
+            height: 720,
+            bytes: 245_000,
+        };
+        assert!(matches!(
+            save_image(&c, &img, 2).unwrap(),
+            Saved::Inserted(_)
+        ));
+        assert!(matches!(save_image(&c, &img, 3).unwrap(), Saved::Bumped(_)));
+        let v = serde_json::to_value(list_entries(&c, "", 10).unwrap()).unwrap();
+        assert_eq!(v[0]["kind"], "item");
+        assert_eq!(v[0]["contentType"], "image");
+        assert_eq!(v[0]["lastUsedAt"], 3);
+        assert_eq!(v[0]["image"]["width"], 1280);
+        assert_eq!(v[0]["image"]["height"], 720);
+        assert_eq!(v[0]["image"]["bytes"], 245_000);
+        let url = v[0]["image"]["thumbUrl"].as_str().unwrap();
+        assert!(url.ends_with(&format!("/{key}.thumb.png")), "{url}");
+        assert_eq!(v[1]["contentType"], "text");
+        assert!(v[1].get("image").is_none());
+        // Text search never returns images.
+        assert_eq!(kinds(&list_entries(&c, "t", 10).unwrap()), ["i:t"]);
     }
 
     #[test]

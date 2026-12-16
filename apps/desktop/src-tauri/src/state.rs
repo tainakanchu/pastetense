@@ -8,6 +8,7 @@ use tauri::Wry;
 
 use crate::db::Settings;
 use crate::hold::{self, SecretHold};
+use crate::images::ImageStore;
 use crate::sync::{OnChange, SyncHandle};
 
 /// How long a self-written clipboard value is ignored by the watcher.
@@ -31,6 +32,11 @@ pub struct AppState {
     pub secret_hold: AtomicBool,
     pub secret_hold_secs: AtomicU32,
     concealed_self_write: Mutex<Option<Instant>>,
+    pub record_images: AtomicBool,
+    pub images: ImageStore,
+    /// When we last wrote an image to the clipboard (its re-read pixels may
+    /// differ, e.g. colour space, so it is matched by time, not content).
+    image_self_write: Mutex<Option<Instant>>,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -38,7 +44,12 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl AppState {
-    pub fn new(conn: Connection, settings: &Settings, on_remote_change: OnChange) -> Self {
+    pub fn new(
+        conn: Connection,
+        images: ImageStore,
+        settings: &Settings,
+        on_remote_change: OnChange,
+    ) -> Self {
         let db = Arc::new(Mutex::new(conn));
         Self {
             sync: SyncHandle::new(db.clone(), on_remote_change),
@@ -52,11 +63,30 @@ impl AppState {
             secret_hold: AtomicBool::new(settings.secret_hold),
             secret_hold_secs: AtomicU32::new(hold::clamp_secs(settings.secret_hold_secs)),
             concealed_self_write: Mutex::new(None),
+            record_images: AtomicBool::new(settings.record_images),
+            images,
+            image_self_write: Mutex::new(None),
         }
     }
 
     pub fn db(&self) -> MutexGuard<'_, Connection> {
         lock(&self.db)
+    }
+
+    /// The lock itself, for work that takes and releases it more than once.
+    pub fn db_mutex(&self) -> &Mutex<Connection> {
+        &self.db
+    }
+
+    pub fn mark_image_self_write(&self) {
+        *lock(&self.image_self_write) = Some(Instant::now());
+    }
+
+    /// True (and clears the mark) for the first image change after our own write.
+    pub fn take_image_self_write(&self) -> bool {
+        lock(&self.image_self_write)
+            .take()
+            .is_some_and(|at| at.elapsed() < SELF_WRITE_WINDOW)
     }
 
     pub fn is_paused(&self) -> bool {

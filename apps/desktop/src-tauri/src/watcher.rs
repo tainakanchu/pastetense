@@ -1,6 +1,7 @@
 //! Background thread polling a cheap clipboard change counter.
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,10 +10,11 @@ use tauri::{AppHandle, Emitter, Manager};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
-use crate::db::{self, Hole, HoleReason, Saved};
+use crate::db::{self, Hole, HoleReason, NewImage, Saved};
 use crate::hold::{Held, SecretHold};
+use crate::images::{self, ImageStore};
 use crate::platform::{self, Marker};
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 use crate::sync;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -27,15 +29,17 @@ pub fn now_ms() -> i64 {
 }
 
 pub fn spawn(app: AppHandle) {
+    let gate = Arc::new(Mutex::new(HoleGate::default()));
+    let images = ImageWorker::spawn(app.clone(), gate.clone());
     let result = thread::Builder::new()
         .name("clipboard-watcher".into())
-        .spawn(move || run(app));
+        .spawn(move || run(app, gate, images));
     if let Err(e) = result {
         eprintln!("pastetense: failed to start clipboard watcher: {e}");
     }
 }
 
-fn run(app: AppHandle) {
+fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) {
     let mut clipboard: Option<arboard::Clipboard> = None;
     let mut last_count = platform::change_count();
     // Only used when no change counter exists (Linux dev fallback). Seeded with the
@@ -48,7 +52,6 @@ fn run(app: AppHandle) {
             .and_then(|cb| cb.get_text().ok())
             .map(|t| db::hash_text(&t));
     }
-    let mut gate = HoleGate::default();
 
     loop {
         thread::sleep(POLL_INTERVAL);
@@ -93,7 +96,7 @@ fn run(app: AppHandle) {
             let conn = state.db();
             capture_concealed(
                 &conn,
-                &mut gate,
+                &mut lock(&gate),
                 &state.held,
                 secret,
                 ttl,
@@ -101,9 +104,15 @@ fn run(app: AppHandle) {
                 now_ms(),
             )
         } else if marker != Marker::None {
-            // Never read the content of a concealed copy.
+            // Never read the content of a concealed copy (images included).
             let conn = state.db();
-            ingest(&conn, &mut gate, Observed::Concealed, max_items, now_ms())
+            ingest(
+                &conn,
+                &mut lock(&gate),
+                Observed::Concealed,
+                max_items,
+                now_ms(),
+            )
         } else {
             if clipboard.is_none() {
                 clipboard = arboard::Clipboard::new().ok();
@@ -112,7 +121,18 @@ fn run(app: AppHandle) {
                 continue;
             };
             // Non-text content (images, files) simply yields an error here.
-            let Ok(text) = cb.get_text() else {
+            let text = cb.get_text().ok();
+            // Text wins when both are present (Office cells, Finder files: the
+            // text is what people paste). Image-only, or only blank text: image.
+            let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
+            if !has_text && state.record_images.load(Ordering::Relaxed) && platform::has_image() {
+                if let Some(worker) = &images {
+                    let blank_hash = text.as_deref().map(db::hash_text);
+                    worker.offer(count, blank_hash);
+                    continue;
+                }
+            }
+            let Some(text) = text else {
                 continue;
             };
             let hash = db::hash_text(&text);
@@ -128,7 +148,7 @@ fn run(app: AppHandle) {
             let conn = state.db();
             let r = ingest(
                 &conn,
-                &mut gate,
+                &mut lock(&gate),
                 Observed::Text { text: &text, hash },
                 max_items,
                 now_ms(),
@@ -137,24 +157,197 @@ fn run(app: AppHandle) {
             drop(text);
             r
         };
+        report(&app, &state, outcome.map_err(|e| e.to_string()));
+    }
+}
 
-        match outcome {
-            Ok(Outcome::Ignored) => {}
-            Ok(Outcome::Plugged) => {
-                let _ = app.emit(HISTORY_CHANGED, ());
+/// Tells the panel (and sync) what happened.
+fn report(app: &AppHandle, state: &AppState, outcome: Result<Outcome, String>) {
+    match outcome {
+        Ok(Outcome::Ignored) => {}
+        Ok(Outcome::Plugged) => {
+            let _ = app.emit(HISTORY_CHANGED, ());
+        }
+        Ok(Outcome::Hole(hole)) => {
+            let _ = app.emit(HOLE_ADDED, hole);
+        }
+        Ok(Outcome::Saved { queued }) => {
+            if queued {
+                state.sync.poke();
             }
-            Ok(Outcome::Hole(hole)) => {
-                let _ = app.emit(HOLE_ADDED, hole);
+            // Pruning may have dropped image rows: remove their files.
+            if let Err(e) = state.images.sweep(&state.db()) {
+                eprintln!("pastetense: images: {e}");
             }
-            Ok(Outcome::Saved { queued }) => {
-                if queued {
-                    state.sync.poke();
+            let _ = app.emit(HISTORY_CHANGED, ());
+        }
+        Err(e) => eprintln!("pastetense: failed to store clipboard item: {e}"),
+    }
+}
+
+/// A clipboard change that may be an image, for the image worker.
+struct ImageJob {
+    /// Change count it was seen at (`None` without a counter).
+    count: Option<i64>,
+    /// The clipboard also had blank text: a `blank` hole if there is no image after all.
+    blank_hash: Option<i64>,
+}
+
+/// Reading, decoding, hashing and encoding images happens on this thread so
+/// the watcher's 400 ms poll never waits for it. One image is in memory at a time.
+struct ImageWorker {
+    tx: mpsc::Sender<ImageJob>,
+    /// Without a change counter the watcher offers every poll: only one at a time.
+    busy: Arc<AtomicBool>,
+}
+
+impl ImageWorker {
+    fn spawn(app: AppHandle, gate: Arc<Mutex<HoleGate>>) -> Option<Self> {
+        let (tx, rx) = mpsc::channel::<ImageJob>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let worker_busy = busy.clone();
+        let spawned = thread::Builder::new()
+            .name("image-worker".into())
+            .spawn(move || {
+                let mut last_key = None;
+                if platform::change_count().is_none() {
+                    // Like the text seed: what is on the clipboard at startup is not new.
+                    last_key = platform::read_image().and_then(|c| match images::prepare(c) {
+                        images::Prepared::Image(d) => Some(d.key),
+                        _ => None,
+                    });
                 }
-                let _ = app.emit(HISTORY_CHANGED, ());
+                while let Ok(job) = rx.recv() {
+                    let state = app.state::<AppState>();
+                    let outcome = image_job(&state, &gate, job, &mut last_key);
+                    worker_busy.store(false, Ordering::Release);
+                    report(&app, &state, outcome);
+                }
+            });
+        match spawned {
+            Ok(_) => Some(Self { tx, busy }),
+            Err(e) => {
+                eprintln!("pastetense: failed to start image worker: {e}");
+                None
             }
-            Err(e) => eprintln!("pastetense: failed to store clipboard item: {e}"),
         }
     }
+
+    fn offer(&self, count: Option<i64>, blank_hash: Option<i64>) {
+        if count.is_none() && self.busy.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _ = self.tx.send(ImageJob { count, blank_hash });
+    }
+}
+
+fn image_job(
+    state: &AppState,
+    gate: &Mutex<HoleGate>,
+    job: ImageJob,
+    last_key: &mut Option<String>,
+) -> Result<Outcome, String> {
+    let current = || job.count.is_none() || platform::change_count() == job.count;
+    // Stale (a newer change is queued behind us), paused or turned off meanwhile.
+    if !current() || state.is_paused() || !state.record_images.load(Ordering::Relaxed) {
+        return Ok(Outcome::Ignored);
+    }
+    // Markers were checked by the watcher; check again in case the content changed.
+    if platform::clipboard_marker() != Marker::None {
+        return Ok(Outcome::Ignored);
+    }
+    let clip = platform::read_image();
+    if !current() {
+        return Ok(Outcome::Ignored);
+    }
+    let max_items = state.max_items.load(Ordering::Relaxed);
+    let Some(clip) = clip else {
+        return match job.blank_hash {
+            Some(hash) => ingest(
+                &state.db(),
+                &mut lock(gate),
+                Observed::Skipped(HoleReason::Blank, Some(hash)),
+                max_items,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string()),
+            None => Ok(Outcome::Ignored),
+        };
+    };
+    let decoded = match images::prepare(clip) {
+        images::Prepared::Image(d) => d,
+        images::Prepared::TooLarge => {
+            return ingest(
+                &state.db(),
+                &mut lock(gate),
+                Observed::Skipped(HoleReason::TooLarge, None),
+                max_items,
+                now_ms(),
+            )
+            .map_err(|e| e.to_string());
+        }
+        images::Prepared::Unreadable => return Ok(Outcome::Ignored),
+    };
+    if job.count.is_none() {
+        if last_key.as_deref() == Some(decoded.key.as_str()) {
+            return Ok(Outcome::Ignored);
+        }
+        *last_key = Some(decoded.key.clone());
+    }
+    if state.take_image_self_write() {
+        return Ok(Outcome::Ignored);
+    }
+    store_image(
+        state.db_mutex(),
+        &state.images,
+        gate,
+        decoded,
+        max_items,
+        now_ms(),
+    )
+}
+
+/// Bump an image already in history, or encode it, write its files and insert
+/// it. Encoding happens without the database lock; the files are written under
+/// it so a concurrent `sweep` cannot remove them before the row exists.
+/// Images are local only: no sync op.
+pub(crate) fn store_image(
+    db: &Mutex<Connection>,
+    store: &ImageStore,
+    gate: &Mutex<HoleGate>,
+    decoded: images::Decoded,
+    max_items: u32,
+    now: i64,
+) -> Result<Outcome, String> {
+    let err = |e: rusqlite::Error| e.to_string();
+    if db::bump_image(&lock(db), decoded.hash, now)
+        .map_err(err)?
+        .is_some()
+    {
+        lock(gate).reset();
+        return Ok(Outcome::Saved { queued: false });
+    }
+    let (key, hash) = (decoded.key.clone(), decoded.hash);
+    let enc = images::encode(decoded).map_err(|e| e.to_string())?;
+    let conn = lock(db);
+    store.write(&key, &enc).map_err(|e| e.to_string())?;
+    let saved = db::save_image(
+        &conn,
+        &NewImage {
+            key: &key,
+            hash,
+            width: enc.width,
+            height: enc.height,
+            bytes: enc.png.len() as i64,
+        },
+        now,
+    )
+    .map_err(err)?;
+    if matches!(saved, Saved::Inserted(_)) {
+        db::prune(&conn, max_items).map_err(err)?;
+    }
+    lock(gate).reset();
+    Ok(Outcome::Saved { queued: false })
 }
 
 /// What the watcher saw on a clipboard change.
@@ -165,6 +358,9 @@ pub(crate) enum Observed<'a> {
         text: &'a str,
         hash: i64,
     },
+    /// Not recorded for a reason found without storing anything (image over the
+    /// limits; blank text next to a missing image). `hash` merges repeats.
+    Skipped(HoleReason, Option<i64>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -215,7 +411,7 @@ impl HoleGate {
         !dup
     }
 
-    fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.last = None;
         self.last_hole = None;
     }
@@ -232,6 +428,7 @@ pub(crate) fn ingest(
 ) -> rusqlite::Result<Outcome> {
     let (reason, hash) = match observed {
         Observed::Concealed => (HoleReason::Concealed, None),
+        Observed::Skipped(reason, hash) => (reason, hash),
         Observed::Text { text, hash } => match skip_reason(text) {
             Some(reason) => (reason, Some(hash)),
             None => {
@@ -525,5 +722,246 @@ mod tests {
             saw_plain |= contains(&bytes, b"before and after");
         }
         assert!(saw_plain, "control text not found: the scan is blind");
+    }
+
+    // ------------------------------------------------------------ images
+
+    use crate::images::tests::{png_of, sample};
+    use crate::images::{ClipImage, Prepared};
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        db: Mutex<Connection>,
+        store: ImageStore,
+        gate: Mutex<HoleGate>,
+    }
+
+    fn env() -> Env {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("images");
+        let c = db::open(&dir.path().join("history.sqlite3")).unwrap();
+        sync::store::set_emitting(&c, true).unwrap();
+        Env {
+            store: ImageStore::new(root.clone()).unwrap(),
+            root,
+            _dir: dir,
+            db: Mutex::new(c),
+            gate: Mutex::new(HoleGate::default()),
+        }
+    }
+
+    impl Env {
+        fn copy(&self, img: &image::RgbaImage, max_items: u32, now: i64) -> Outcome {
+            let Prepared::Image(d) = images::prepare(ClipImage::Png(png_of(img))) else {
+                panic!("not an image")
+            };
+            store_image(&self.db, &self.store, &self.gate, d, max_items, now).unwrap()
+        }
+
+        fn files(&self) -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(&self.root)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            v.sort();
+            v
+        }
+
+        fn items(&self) -> Vec<db::Item> {
+            db::list(&self.db.lock().unwrap(), "", 100).unwrap()
+        }
+
+        fn sweep(&self) {
+            self.store.sweep(&self.db.lock().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn image_is_stored_as_files_and_deduped() {
+        let e = env();
+        let img = sample(640, 360, 1);
+        assert_eq!(e.copy(&img, 100, 10), Outcome::Saved { queued: false });
+        let items = e.items();
+        assert_eq!(items.len(), 1);
+        let it = &items[0];
+        assert_eq!(it.content_type, db::ContentType::Image);
+        assert_eq!(it.preview, "");
+        let info = it.image.as_ref().unwrap();
+        assert_eq!((info.width, info.height), (640, 360));
+        let key = info
+            .thumb_url
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .strip_suffix(".thumb.png")
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            e.files(),
+            [format!("{key}.png"), format!("{key}.thumb.png")]
+        );
+        let png = std::fs::read(e.store.full_path(&key)).unwrap();
+        assert_eq!(info.bytes, png.len() as i64);
+        let thumb =
+            image::load_from_memory(&std::fs::read(e.store.thumb_path(&key)).unwrap()).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (192, 108));
+        // Nothing in SQLite but metadata.
+        let content: String =
+            e.db.lock()
+                .unwrap()
+                .query_row("SELECT content FROM items", [], |r| r.get(0))
+                .unwrap();
+        assert_eq!(content, "");
+
+        // Copying the same pixels again bumps the row; no new files.
+        e.copy(&sample(10, 10, 9), 100, 20);
+        assert_eq!(e.copy(&img, 100, 30), Outcome::Saved { queued: false });
+        let items = e.items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].image.as_ref().unwrap().width, 640);
+        assert_eq!((items[0].created_at, items[0].last_used_at), (10, 30));
+        assert_eq!(e.files().len(), 4);
+        // Pasting goes back to the same PNG.
+        assert_eq!(
+            db::payload(&e.db.lock().unwrap(), items[0].id).unwrap(),
+            Some(db::Payload::Image { key })
+        );
+    }
+
+    #[test]
+    fn images_are_never_synced_or_searchable() {
+        let e = env();
+        e.copy(&sample(20, 20, 1), 100, 1);
+        let c = e.db.lock().unwrap();
+        let id = db::list(&c, "", 10).unwrap()[0].id;
+        let ops = |c: &Connection| -> i64 {
+            c.query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(ops(&c), 0);
+        db::toggle_pin(&c, id).unwrap();
+        assert!(!sync::store::record_pin(&c, id, true).unwrap());
+        assert!(!sync::store::record_delete(&c, id).unwrap());
+        assert_eq!(sync::store::reconcile(&c).unwrap(), 0);
+        assert_eq!(sync::store::queue_snapshot(&c).unwrap(), 0);
+        db::toggle_pin(&c, id).unwrap();
+        assert_eq!(sync::store::record_clear_unpinned(&c).unwrap(), 0);
+        assert_eq!(ops(&c), 0);
+        // Not a search result, even for an empty-content match.
+        assert!(db::list(&c, "a", 10).unwrap().is_empty());
+        assert!(db::list(&c, "png", 10).unwrap().is_empty());
+        assert_eq!(db::content(&c, id).unwrap(), None);
+    }
+
+    #[test]
+    fn prune_and_clear_delete_image_files() {
+        let e = env();
+        for i in 0..4u8 {
+            e.copy(&sample(16, 16, i), 100, i64::from(i));
+        }
+        assert_eq!(e.files().len(), 8);
+        // A 5th copy with max 3: the two oldest go, files included.
+        e.copy(&sample(16, 16, 9), 3, 10);
+        e.sweep();
+        assert_eq!(e.items().len(), 3);
+        assert_eq!(e.files().len(), 6);
+
+        let c = e.db.lock().unwrap();
+        let pinned = db::list(&c, "", 10).unwrap()[2].id;
+        db::toggle_pin(&c, pinned).unwrap();
+        db::clear_unpinned(&c).unwrap();
+        e.store.sweep(&c).unwrap();
+        drop(c);
+        assert_eq!(e.items().len(), 1);
+        assert_eq!(e.files().len(), 2, "pinned image keeps its files");
+
+        let id = e.items()[0].id;
+        db::delete(&e.db.lock().unwrap(), id).unwrap();
+        e.sweep();
+        assert!(e.files().is_empty());
+    }
+
+    #[test]
+    fn recopy_after_delete_keeps_files() {
+        let e = env();
+        let img = sample(30, 30, 3);
+        e.copy(&img, 100, 1);
+        let id = e.items()[0].id;
+        db::delete(&e.db.lock().unwrap(), id).unwrap();
+        // Copied again before the sweep ran: the new row owns the files.
+        e.copy(&img, 100, 2);
+        e.sweep();
+        assert_eq!(e.items().len(), 1);
+        assert_eq!(e.files().len(), 2);
+    }
+
+    #[test]
+    fn orphan_files_are_removed_at_startup() {
+        let e = env();
+        e.copy(&sample(8, 8, 1), 100, 1);
+        let keep = e.files();
+        let orphan = "ffffffffffffffffffffffffffffffff";
+        for name in [
+            format!("{orphan}.png"),
+            format!("{orphan}.thumb.png"),
+            format!("{orphan}.tmp"),
+            "notes.txt".to_string(),
+        ] {
+            std::fs::write(e.root.join(name), b"x").unwrap();
+        }
+        let n = e.store.cleanup_orphans(&e.db.lock().unwrap()).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(e.files(), keep);
+    }
+
+    #[test]
+    fn too_large_image_is_a_hole() {
+        let e = env();
+        let c = e.db.lock().unwrap();
+        let mut g = e.gate.lock().unwrap();
+        assert!(matches!(
+            images::prepare(ClipImage::Png(png_of(&image::RgbaImage::new(8193, 2)))),
+            Prepared::TooLarge
+        ));
+        let out = ingest(
+            &c,
+            &mut g,
+            Observed::Skipped(HoleReason::TooLarge, None),
+            100,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            out,
+            Outcome::Hole(Hole {
+                reason: HoleReason::TooLarge,
+                ..
+            })
+        ));
+        assert_eq!(hole_reasons(&c), ["too_large"]);
+        drop((c, g));
+        assert!(e.items().is_empty());
+        assert!(e.files().is_empty());
+    }
+
+    #[test]
+    fn remote_ops_leave_images_alone() {
+        let e = env();
+        e.copy(&sample(12, 12, 4), 100, 5);
+        let a = db::open_in_memory().unwrap();
+        sync::store::set_emitting(&a, true).unwrap();
+        for i in 0..3 {
+            let t = format!("remote {i}");
+            db::save(&a, &t, 10 + i).unwrap();
+            sync::store::record_add(&a, &t, 10 + i).unwrap();
+        }
+        let c = e.db.lock().unwrap();
+        for (_, op) in sync::store::outbox_after(&a, 0, usize::MAX).unwrap() {
+            sync::store::apply_remote(&c, &op, 100).unwrap();
+        }
+        let items = db::list(&c, "", 100).unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[3].content_type, db::ContentType::Image);
     }
 }

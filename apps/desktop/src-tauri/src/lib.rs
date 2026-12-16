@@ -1,6 +1,7 @@
 mod commands;
 mod db;
 mod hold;
+mod images;
 mod panel;
 mod placement;
 mod platform;
@@ -47,11 +48,21 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let conn = db::open(&dir.join("history.sqlite3"))?;
             let settings = db::load_settings(&conn)?;
+            let images = images::ImageStore::new(dir.join("images"))?;
+            if let Err(e) = images.cleanup_orphans(&conn) {
+                eprintln!("pastetense: images: {e}");
+            }
             let emitter = app.handle().clone();
             let on_remote_change: sync::OnChange = std::sync::Arc::new(move || {
+                // Remote ops can prune local image rows (never add them).
+                if let Some(state) = emitter.try_state::<AppState>() {
+                    if let Err(e) = state.images.sweep(&state.db()) {
+                        eprintln!("pastetense: images: {e}");
+                    }
+                }
                 let _ = emitter.emit(watcher::HISTORY_CHANGED, ());
             });
-            app.manage(AppState::new(conn, &settings, on_remote_change));
+            app.manage(AppState::new(conn, images, &settings, on_remote_change));
             app.state::<AppState>()
                 .sync
                 .restart(&sync::SyncConfig::from_settings(&settings));
@@ -79,6 +90,16 @@ pub fn run() {
                 }
                 _ => {}
             }
+        })
+        // Thumbnails for the list: only `<key>.thumb.png` from the images
+        // directory (see `ImageStore::resolve_thumb`); full images are never served.
+        .register_asynchronous_uri_scheme_protocol(images::SCHEME, |ctx, request, responder| {
+            let path = request.uri().path().to_string();
+            let file = ctx
+                .app_handle()
+                .try_state::<AppState>()
+                .and_then(|state| state.images.resolve_thumb(&path));
+            std::thread::spawn(move || responder.respond(thumb_response(file)));
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_items,
@@ -108,6 +129,22 @@ pub fn run() {
                 clear_held(app);
             }
         });
+}
+
+fn thumb_response(file: Option<std::path::PathBuf>) -> tauri::http::Response<Vec<u8>> {
+    use tauri::http::{header, Response, StatusCode};
+    let body = file.and_then(|f| std::fs::read(f).ok());
+    let builder = Response::builder().header(header::CACHE_CONTROL, "max-age=31536000, immutable");
+    let res = match body {
+        Some(bytes) => builder
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/png")
+            .body(bytes),
+        None => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Vec::new()),
+    };
+    res.unwrap_or_default()
 }
 
 /// Screen lock, sleep, quit: forget every held secret.

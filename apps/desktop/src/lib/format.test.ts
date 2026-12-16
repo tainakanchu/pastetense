@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStatus } from "./api";
-import { relativeTime, syncAgo, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
+import { fitBox, formatBytes, imageLabel, relativeTime, syncAgo, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -108,5 +108,33 @@ describe("syncAgo", () => {
     expect(syncAgo(now - 2_000, now)).toBe("たった今");
     expect(syncAgo(now - 12_000, now)).toBe("12秒前");
     expect(syncAgo(now - 5 * 60_000, now)).toBe("5分前");
+  });
+});
+
+describe("image size labels", () => {
+  it("formats bytes", () => {
+    expect(formatBytes(0)).toBe("0 B");
+    expect(formatBytes(820)).toBe("820 B");
+    expect(formatBytes(1023)).toBe("1023 B");
+    expect(formatBytes(1024)).toBe("1 KB");
+    expect(formatBytes(250_880)).toBe("245 KB");
+    expect(formatBytes(1024 * 1024 - 1)).toBe("1 MB");
+    expect(formatBytes(1.25 * 1024 * 1024)).toBe("1.3 MB");
+    expect(formatBytes(12.4 * 1024 * 1024)).toBe("12 MB");
+    expect(formatBytes(-1)).toBe("");
+  });
+  it("labels an image", () => {
+    expect(imageLabel({ width: 1280, height: 720, bytes: 250_880 })).toBe("画像 1280×720 · 245 KB");
+  });
+});
+
+describe("fitBox", () => {
+  it("fits wide, tall and small images without upscaling", () => {
+    expect(fitBox(1280, 720, 52, 28)).toEqual({ width: 50, height: 28 });
+    expect(fitBox(4000, 500, 52, 28)).toEqual({ width: 52, height: 7 });
+    expect(fitBox(300, 1200, 52, 28)).toEqual({ width: 7, height: 28 });
+    expect(fitBox(16, 16, 52, 28)).toEqual({ width: 16, height: 16 });
+    expect(fitBox(8000, 1, 52, 28)).toEqual({ width: 52, height: 4 });
+    expect(fitBox(0, 0, 52, 28)).toEqual({ width: 28, height: 28 });
   });
 });

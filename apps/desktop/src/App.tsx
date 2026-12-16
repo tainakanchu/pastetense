@@ -3,6 +3,7 @@ import { api, events, type Entry, type Hole, type Item, type PanelView, type Pas
 import {
   clampSelection,
   entryKey,
+  isImageItem,
   isItem,
   isPlugged,
   isSelectable,
@@ -12,6 +13,7 @@ import {
 } from "./lib/entries";
 import { isMac } from "./lib/format";
 import { ItemRow } from "./ItemRow";
+import { ImagePreview } from "./ImagePreview";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
 import { ClipboardIcon, GearIcon, NoResultIcon, PinIcon, SearchIcon, ShieldIcon } from "./icons";
@@ -395,13 +397,16 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   <ClipboardIcon />
                 </span>
                 <span className="empty-title">まだ何もコピーしていません</span>
-                <span className="empty-sub">テキストをコピーすると、ここに残ります</span>
+                <span className="empty-sub">テキストや画像をコピーすると、ここに残ります</span>
               </>
             )}
           </li>
         )}
         <li className="list-fill" role="presentation" aria-hidden />
       </ul>
+      {isImageItem(active) && (
+        <ImagePreview image={active.image} index={selected} panelRef={panelRef} listRef={listRef} />
+      )}
 
       <div className="footer" aria-hidden>
         <span>

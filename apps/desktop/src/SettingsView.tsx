@@ -139,6 +139,19 @@ export function SettingsView({ onBack, onCleared }: Props) {
                 onChange={(e) => void save({ ...settings, paused: e.target.checked })}
               />
             </label>
+            <label className="field toggle">
+              <span>
+                画像も記録する
+                <span className="field-hint">この端末だけに保存します（同期しません）</span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={settings.recordImages}
+                onChange={(e) => void save({ ...settings, recordImages: e.target.checked })}
+              />
+            </label>
           </section>
 
           <section className="group-block" aria-labelledby="hold-title">

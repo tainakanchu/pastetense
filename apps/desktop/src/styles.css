@@ -814,3 +814,67 @@ kbd {
   .lid-pop { display: none; }
   .hotkey-field { animation: none !important; }
 }
+
+/* ── Images ─────────────────────────────────────────────────────────────── */
+
+/* Subtle checkerboard, only behind the image itself (shows transparency). */
+.thumb,
+.image-preview {
+  --check: rgba(0, 0, 0, 0.06);
+  background-color: var(--input-bg);
+  background-image:
+    linear-gradient(45deg, var(--check) 25%, transparent 25%, transparent 75%, var(--check) 75%),
+    linear-gradient(45deg, var(--check) 25%, transparent 25%, transparent 75%, var(--check) 75%);
+  background-size: 8px 8px;
+  background-position: 0 0, 4px 4px;
+}
+@media (prefers-color-scheme: dark) {
+  .thumb,
+  .image-preview { --check: rgba(255, 255, 255, 0.07); }
+}
+.thumb-slot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  width: 46px;
+  height: 28px;
+}
+.thumb {
+  display: block;
+  overflow: hidden;
+  border-radius: 4px;
+  box-shadow: 0 0 0 1px var(--hairline);
+}
+.thumb img,
+.image-preview img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.image-label { color: var(--text-2); }
+.image-dims,
+.image-bytes {
+  font-variant-numeric: tabular-nums;
+}
+.image-dims { margin-left: 6px; color: var(--text); }
+.image-sep { margin: 0 5px; color: var(--text-3); }
+.row.selected .image-label { color: var(--text); }
+
+.image-preview {
+  background-color: var(--surface);
+  position: absolute;
+  z-index: 5;
+  overflow: hidden;
+  border-radius: 6px;
+  box-shadow: 0 0 0 1px var(--ring), 0 6px 18px rgba(0, 0, 0, 0.18);
+  pointer-events: none;
+  animation: preview-in 120ms ease-out;
+}
+@keyframes preview-in {
+  from { opacity: 0; transform: translateY(-2px); }
+  to { opacity: 1; transform: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .image-preview { animation: none; }
+}

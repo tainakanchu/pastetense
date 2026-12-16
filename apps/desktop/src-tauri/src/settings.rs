@@ -81,12 +81,18 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
         .secret_hold_secs
         .store(next.secret_hold_secs, Ordering::Relaxed);
     apply_hold(&state.held, &prev, &next);
+    state
+        .record_images
+        .store(next.record_images, Ordering::Relaxed);
 
     {
         let conn = state.db();
         db::save_settings(&conn, &next).map_err(|e| e.to_string())?;
         if next.max_items < prev.max_items {
             db::prune(&conn, next.max_items).map_err(|e| e.to_string())?;
+            if let Err(e) = state.images.sweep(&conn) {
+                eprintln!("pastetense: images: {e}");
+            }
         }
     }
     let sync_cfg = SyncConfig::from_settings(&next);

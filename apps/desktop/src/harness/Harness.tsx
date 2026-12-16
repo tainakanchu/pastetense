@@ -4,6 +4,7 @@
  * Loaded only outside Tauri; excluded from `tauri build` (see main.tsx).
  *
  *   ?scenario=default|empty|search|settings|noax|live   (&q=… for search)
+ *   ?scenario=images  default history plus image copies (thumbnails drawn on a canvas)
  *   settings variants: settings-relay (Drive+relay), settings-login (signed out), settings-nodrive
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
  *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__pastetenseMock

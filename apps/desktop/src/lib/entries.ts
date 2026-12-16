@@ -1,6 +1,9 @@
 import type { Entry, Hole, HoleReason, Item } from "./api";
 
 export const isItem = (e: Entry | undefined): e is Item => e?.kind === "item";
+/** Image items carry `image` (thumbnail, size); everything else is text. */
+export const isImageItem = (e: Entry | undefined): e is Item & { image: NonNullable<Item["image"]> } =>
+  e?.kind === "item" && e.contentType === "image" && e.image !== undefined;
 export const isHole = (e: Entry | undefined): e is Hole => e?.kind === "hole";
 
 /** A hole whose secret is held in memory right now ("plugged"): pasteable. */
@@ -28,9 +31,9 @@ export function unplugExpired(entries: Entry[], nowMs: number): Entry[] {
 /** Stable key / DOM id fragment for an entry (item ids and hole ids live in different spaces). */
 export const entryKey = (e: Entry): string => (e.kind === "item" ? `i${e.id}` : `h${e.id}`);
 
-/** Holes are only shown in the unfiltered list. */
+/** Holes and images are only shown in the unfiltered list (search is by text). */
 export function visibleEntries(entries: Entry[], query: string): Entry[] {
-  return query.trim() === "" ? entries : entries.filter(isItem);
+  return query.trim() === "" ? entries : entries.filter((e) => isItem(e) && !isImageItem(e));
 }
 
 /** Index of the first selectable entry, or -1. */

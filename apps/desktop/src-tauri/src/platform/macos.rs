@@ -4,15 +4,21 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use objc2::rc::autoreleasepool;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSPasteboard, NSRunningApplication, NSWorkspace,
+    NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard,
+    NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardTypeTIFF, NSPasteboardWriting,
+    NSRunningApplication, NSWorkspace,
 };
 use objc2_foundation::{
-    NSDictionary, NSDistributedNotificationCenter, NSNotification, NSNumber, NSString,
+    NSArray, NSData, NSDictionary, NSDistributedNotificationCenter, NSNotification, NSNumber,
+    NSString,
 };
 
 use super::markers::{classify_mac, Marker};
 use super::SessionCallback;
+use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
     autoreleasepool(|_| Some(NSPasteboard::generalPasteboard().changeCount() as i64))
@@ -26,6 +32,76 @@ pub fn clipboard_marker() -> Marker {
         };
         let names: Vec<String> = types.iter().map(|t| t.to_string()).collect();
         classify_mac(names.iter().map(String::as_str))
+    })
+}
+
+/// Type list only: PNG or TIFF data present.
+pub fn has_image() -> bool {
+    autoreleasepool(|_| {
+        let Some(types) = NSPasteboard::generalPasteboard().types() else {
+            return false;
+        };
+        // SAFETY: framework-provided constant names.
+        let (png, tiff) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+        types.iter().any(|t| &*t == png || &*t == tiff)
+    })
+}
+
+/// `public.png` as-is when present (screenshots, browsers); otherwise TIFF,
+/// converted to PNG by AppKit after checking its size (no TIFF decoder here).
+pub fn read_image() -> Option<ClipImage> {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        // SAFETY: framework-provided constant names.
+        let (png_type, tiff_type) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+        if let Some(png) = pb.dataForType(png_type) {
+            if png.length() as u64 > images::MAX_RGBA_BYTES {
+                return Some(ClipImage::TooLarge);
+            }
+            return Some(ClipImage::Png(png.to_vec()));
+        }
+        let tiff = pb.dataForType(tiff_type)?;
+        let rep = NSBitmapImageRep::imageRepWithData(&tiff)?;
+        let (w, h) = (rep.pixelsWide(), rep.pixelsHigh());
+        let fits = match (u32::try_from(w), u32::try_from(h)) {
+            (Ok(w), Ok(h)) => images::within_limits(w, h),
+            _ => false,
+        };
+        if !fits {
+            return Some(ClipImage::TooLarge);
+        }
+        let props = NSDictionary::<NSString, AnyObject>::new();
+        // SAFETY: an empty properties dictionary of the documented key type.
+        let png =
+            unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
+        Some(ClipImage::Png(png.to_vec()))
+    })
+}
+
+/// One pasteboard item with PNG and TIFF (older apps only read TIFF).
+pub fn write_image(png: &[u8]) -> Result<(), String> {
+    autoreleasepool(|_| {
+        // SAFETY: framework-provided constant names.
+        let (png_type, tiff_type) = unsafe { (NSPasteboardTypePNG, NSPasteboardTypeTIFF) };
+        let data = NSData::with_bytes(png);
+        let item = NSPasteboardItem::new();
+        if !item.setData_forType(&data, png_type) {
+            return Err("画像を書き込めません".to_string());
+        }
+        if let Some(tiff) =
+            NSBitmapImageRep::imageRepWithData(&data).and_then(|r| r.TIFFRepresentation())
+        {
+            item.setData_forType(&tiff, tiff_type);
+        }
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        if pb.writeObjects(&NSArray::from_retained_slice(&[writer])) {
+            Ok(())
+        } else {
+            Err("画像を書き込めません".to_string())
+        }
     })
 }
 

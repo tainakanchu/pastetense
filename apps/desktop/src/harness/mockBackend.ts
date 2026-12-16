@@ -3,6 +3,7 @@
  * app: see `backend()` in lib/api.ts). Scenario comes from `?scenario=`.
  */
 import type { Backend, Entry, Hole, HoleReason, Item, PanelView, Settings, SyncStatus } from "../lib/api";
+import { sampleImage, type SampleName } from "./sampleImages";
 
 type Listener<T> = (payload: T) => void;
 
@@ -75,6 +76,28 @@ function makeItem(text: string, at: number, pinned = false): Item {
   };
 }
 
+function makeImage(name: SampleName, at: number, pinned = false): Item {
+  return {
+    kind: "item",
+    id: nextItemId++,
+    preview: "",
+    createdAt: at,
+    lastUsedAt: at,
+    pinned,
+    charCount: 0,
+    contentType: "image",
+    image: sampleImage(name),
+  };
+}
+
+/** `?scenario=images`: image copies mixed into the default history. */
+const IMAGES: [number, SampleName][] = [
+  [1 * MIN, "screenshot"],
+  [20 * MIN, "logo"],
+  [45 * MIN, "photo"],
+  [2.2 * HOUR, "chart"],
+];
+
 /** Secret hold: hole id → held until (epoch ms). The mock never has a secret at all. */
 const held = new Map<string, number>();
 const HOLD_SECS = 120;
@@ -97,6 +120,9 @@ function seed() {
     if (isReason(v)) holes.push({ kind: "hole", id: `h${nextHoleId++}`, at: now - ago, reason: v });
     else items.push(makeItem(v, now - ago));
   }
+  if (scenario === "images") {
+    for (const [ago, name] of IMAGES) items.push(makeImage(name, now - ago));
+  }
   if (scenario === "plug") {
     // Copied from a password manager 48 s ago: 1:12 left of 2:00.
     const at = now - 48_000;
@@ -115,6 +141,7 @@ let settings: Settings = {
   syncRelayUrl: "wss://pastetense-relay.example.workers.dev",
   secretHold: scenario === "plug",
   secretHoldSecs: HOLD_SECS,
+  recordImages: true,
 };
 let fingerprint: string | null = "7f3a-c21e";
 // `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.
@@ -290,6 +317,10 @@ export const mockControls = {
   /** Screen lock / sleep: every plug is dropped at once. */
   clearHeld() {
     held.clear();
+    emitHistory();
+  },
+  addImage(name: SampleName = "screenshot") {
+    items.push(makeImage(name, Date.now()));
     emitHistory();
   },
   addItem(text: string) {

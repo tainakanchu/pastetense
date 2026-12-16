@@ -6,6 +6,7 @@ import {
   firstSelectable,
   formatRemaining,
   holeLabel,
+  isImageItem,
   isPlugged,
   isSelectable,
   lineCount,
@@ -168,5 +169,40 @@ describe("hole shapes", () => {
   it("produces an svg data-url mask", () => {
     const s = holeShape("blank", "h1", 428);
     expect(holeMask(s, 428)).toMatch(/^url\("data:image\/svg\+xml,/);
+  });
+});
+
+describe("image items", () => {
+  const image = (id: number): Item => ({
+    ...item(id),
+    preview: "",
+    charCount: 0,
+    contentType: "image",
+    image: { width: 1280, height: 720, bytes: 250_880, thumbUrl: `pastetense-img://localhost/${id}.thumb.png` },
+  });
+  // H Img I H Img I
+  const mixed: Entry[] = [hole("a"), image(1), item(2), hole("b"), image(3), item(4)];
+
+  it("are told apart from text items", () => {
+    expect(isImageItem(mixed[1])).toBe(true);
+    expect(isImageItem(mixed[2])).toBe(false);
+    expect(isImageItem(mixed[0])).toBe(false);
+    expect(isImageItem({ ...item(9), contentType: "text" })).toBe(false);
+  });
+  it("are selectable and stepped through like text", () => {
+    expect(firstSelectable(mixed)).toBe(1);
+    expect(stepSelection(mixed, 1, 1)).toBe(2);
+    expect(stepSelection(mixed, 2, 1)).toBe(4);
+    expect(stepSelection(mixed, 4, -1)).toBe(2);
+    expect(clampSelection(mixed, 3)).toBe(4);
+  });
+  it("count for ⌘/Ctrl+1–9", () => {
+    expect(nthItem(mixed, 1)?.id).toBe(1);
+    expect(nthItem(mixed, 3)?.id).toBe(3);
+    expect(nthItem(mixed, 4)?.id).toBe(4);
+  });
+  it("are hidden while searching", () => {
+    expect(visibleEntries(mixed, "")).toHaveLength(6);
+    expect(visibleEntries(mixed, "item").map((e) => e.id)).toEqual([2, 4]);
   });
 });

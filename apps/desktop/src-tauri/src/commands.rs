@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_updater::UpdaterExt;
 
-use crate::db::{self, Entry, Settings};
+use crate::db::{self, Entry, Payload, Settings};
 use crate::state::AppState;
 use crate::sync::{self, store as sync_store, SyncStatus};
 use crate::watcher::{now_ms, HISTORY_CHANGED};
@@ -65,20 +65,39 @@ pub async fn paste_item(
     id: i64,
     mode: PasteMode,
 ) -> CmdResult<PasteResult> {
-    let text = {
+    let payload = {
         let conn = state.db();
-        let text = db::content(&conn, id)
+        let payload = db::payload(&conn, id)
             .map_err(err)?
             .ok_or("項目が見つかりません")?;
         let now = now_ms();
         db::touch(&conn, id, now).map_err(err)?;
-        queued(&state, sync_store::record_add(&conn, &text, now));
-        text
+        if let Payload::Text(text) = &payload {
+            // Images are local only: never a sync op.
+            queued(&state, sync_store::record_add(&conn, text, now));
+        }
+        payload
     };
-    state.mark_self_write(db::hash_text(&text));
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text))
-        .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
+    match payload {
+        Payload::Text(text) => {
+            state.mark_self_write(db::hash_text(&text));
+            arboard::Clipboard::new()
+                .and_then(|mut cb| cb.set_text(text))
+                .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
+        }
+        Payload::Image { key } => {
+            // The full image is only read here; decoding (Windows / Linux) is off the IPC thread.
+            let png = state
+                .images
+                .read_png(&key)
+                .map_err(|e| format!("画像を読み込めません: {e}"))?;
+            state.mark_image_self_write();
+            tauri::async_runtime::spawn_blocking(move || platform::write_image(&png))
+                .await
+                .map_err(err)?
+                .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
+        }
+    }
     let _ = app.emit(HISTORY_CHANGED, ());
     finish_paste(app, mode).await
 }
@@ -140,7 +159,16 @@ pub async fn toggle_pin(state: State<'_, AppState>, id: i64) -> CmdResult<bool> 
 pub async fn delete_item(state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     let conn = state.db();
     queued(&state, sync_store::record_delete(&conn, id));
-    db::delete(&conn, id).map_err(err)
+    db::delete(&conn, id).map_err(err)?;
+    sweep_images(&state, &conn);
+    Ok(())
+}
+
+/// Removes the files of image rows that were just deleted.
+fn sweep_images(state: &AppState, conn: &rusqlite::Connection) {
+    if let Err(e) = state.images.sweep(conn) {
+        eprintln!("pastetense: images: {e}");
+    }
 }
 
 #[tauri::command]
@@ -149,7 +177,9 @@ pub async fn clear_unpinned(state: State<'_, AppState>) -> CmdResult<usize> {
     queued(&state, sync_store::record_clear_unpinned(&conn));
     // Holes are cleared too, so nothing stays plugged.
     state.held.clear();
-    db::clear_unpinned(&conn).map_err(err)
+    let n = db::clear_unpinned(&conn).map_err(err)?;
+    sweep_images(&state, &conn);
+    Ok(n)
 }
 
 #[tauri::command]

@@ -23,6 +23,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 
 use super::markers::{classify_windows, HistoryFlag, Marker};
 use super::SessionCallback;
+use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
     // SAFETY: no preconditions.
@@ -45,6 +46,64 @@ pub fn clipboard_marker() -> Marker {
         };
         classify_windows(false, flag)
     }
+}
+
+/// Standard formats an image can come in (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`).
+const CF_BITMAP: u32 = 2;
+const CF_DIB: u32 = 8;
+const CF_DIBV5: u32 = 17;
+
+fn png_format() -> u32 {
+    // SAFETY: no preconditions; 0 on failure.
+    unsafe { RegisterClipboardFormatW(w!("PNG")) }
+}
+
+fn available(format: u32) -> bool {
+    // SAFETY: no preconditions.
+    format != 0 && unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
+pub fn has_image() -> bool {
+    [png_format(), CF_DIBV5, CF_DIB, CF_BITMAP]
+        .into_iter()
+        .any(available)
+}
+
+/// Prefers the "PNG" format (browsers, Snipping Tool, Office) as raw bytes;
+/// otherwise checks the DIB header against the limits before arboard decodes it.
+pub fn read_image() -> Option<ClipImage> {
+    let png = png_format();
+    if available(png) {
+        return with_clipboard_data(png, |bytes| {
+            Some(if bytes.len() as u64 > images::MAX_RGBA_BYTES {
+                ClipImage::TooLarge
+            } else {
+                ClipImage::Png(bytes.to_vec())
+            })
+        });
+    }
+    let dib = if available(CF_DIBV5) {
+        CF_DIBV5
+    } else {
+        CF_DIB
+    };
+    let dims = with_clipboard_data(dib, |b| {
+        // BITMAPINFOHEADER: biSize u32, biWidth i32, biHeight i32 (negative = top-down).
+        let w = i32::from_le_bytes(b.get(4..8)?.try_into().ok()?);
+        let h = i32::from_le_bytes(b.get(8..12)?.try_into().ok()?);
+        Some((w.unsigned_abs(), h.unsigned_abs()))
+    });
+    if let Some((w, h)) = dims {
+        if !images::within_limits(w, h) {
+            return Some(ClipImage::TooLarge);
+        }
+    }
+    super::arboard_read_image()
+}
+
+/// arboard writes CF_DIBV5 and "PNG".
+pub fn write_image(png: &[u8]) -> Result<(), String> {
+    super::arboard_write_image(png)
 }
 
 /// Writes `text` marked as excluded from monitoring and from clipboard history,
@@ -135,6 +194,13 @@ extern "system" fn session_wndproc(
 
 /// Reads a DWORD stored in a clipboard format. Opens and closes the clipboard.
 fn read_dword_format(format: u32) -> Option<u32> {
+    with_clipboard_data(format, |b| {
+        Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+    })
+}
+
+/// Opens the clipboard, hands `f` the bytes of `format` while locked, closes it.
+fn with_clipboard_data<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
     // The clipboard may be briefly held by another process; retry a few times.
     let mut opened = false;
     for _ in 0..5 {
@@ -150,16 +216,15 @@ fn read_dword_format(format: u32) -> Option<u32> {
     let value = (|| {
         let handle = unsafe { GetClipboardData(format) }.ok()?;
         let hglobal = HGLOBAL(handle.0);
-        if unsafe { GlobalSize(hglobal) } < std::mem::size_of::<u32>() {
-            return None;
-        }
-        let ptr = unsafe { GlobalLock(hglobal) } as *const u32;
+        let size = unsafe { GlobalSize(hglobal) };
+        let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
         if ptr.is_null() {
             return None;
         }
-        let v = unsafe { ptr.read_unaligned() };
+        // SAFETY: the locked block is `size` bytes and stays valid until unlocked.
+        let v = f(unsafe { std::slice::from_raw_parts(ptr, size) });
         let _ = unsafe { GlobalUnlock(hglobal) };
-        Some(v)
+        v
     })();
     let _ = unsafe { CloseClipboard() };
     value

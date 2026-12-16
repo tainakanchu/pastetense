@@ -1,5 +1,8 @@
 //! Sync bookkeeping in the local SQLite file: per-item merge state, outbox of
 //! local ops, per-device dedupe cursors, and small key/value metadata.
+//!
+//! Only text items take part. Image items (`items.kind = 'image'`) are local
+//! only: no op is ever recorded for them and remote ops never match them.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -213,7 +216,7 @@ pub fn record_add(conn: &Connection, text: &str, used_at: i64) -> Result<bool> {
 fn row_uid(conn: &Connection, row_id: i64) -> Result<Option<(String, i64)>> {
     let row: Option<(String, i64)> = conn
         .query_row(
-            "SELECT content, hash FROM items WHERE id = ?1",
+            "SELECT content, hash FROM items WHERE id = ?1 AND kind = 'text'",
             [row_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -250,7 +253,7 @@ pub fn record_clear_unpinned(conn: &Connection) -> Result<usize> {
         return Ok(0);
     }
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM items WHERE pinned = 0")?
+        .prepare("SELECT id FROM items WHERE pinned = 0 AND kind = 'text'")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_>>()?;
     let mut n = 0;
@@ -273,7 +276,7 @@ pub fn reconcile(conn: &Connection) -> Result<usize> {
                     COALESCE(s.live, 0) = 1 AND COALESCE(s.used_at, 0) >= i.last_used_at,
                     COALESCE(s.pinned, 0) = i.pinned
              FROM items i LEFT JOIN sync_items s ON s.hash = i.hash
-             WHERE length(CAST(i.content AS BLOB)) <= ?1
+             WHERE i.kind = 'text' AND length(CAST(i.content AS BLOB)) <= ?1
                AND (s.uid IS NULL OR s.live = 0 OR s.used_at < i.last_used_at
                     OR s.pinned != i.pinned)",
         )?
@@ -317,9 +320,11 @@ pub fn queue_snapshot(conn: &Connection) -> Result<usize> {
         };
         let text: Option<String> = match (state.is_live(), hash) {
             (true, Some(h)) => tx
-                .query_row("SELECT content FROM items WHERE hash = ?1", [h], |r| {
-                    r.get(0)
-                })
+                .query_row(
+                    "SELECT content FROM items WHERE hash = ?1 AND kind = 'text'",
+                    [h],
+                    |r| r.get(0),
+                )
                 .optional()?,
             _ => None,
         };
@@ -380,7 +385,7 @@ fn materialize(
 ) -> Result<bool> {
     let row: Option<(i64, i64, bool)> = conn
         .query_row(
-            "SELECT id, last_used_at, pinned FROM items WHERE hash = ?1",
+            "SELECT id, last_used_at, pinned FROM items WHERE hash = ?1 AND kind = 'text'",
             [hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
