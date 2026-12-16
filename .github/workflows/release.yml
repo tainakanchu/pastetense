@@ -3,12 +3,50 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # "Run workflow" button in the Actions tab: tags v<package.json version> on
+  # the selected commit and creates the draft release (no local tag push needed).
+  workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
+  # For manual runs: only from main, and refuse if the version was already released.
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(node -p "require('./apps/desktop/package.json').version")
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$REF" != "refs/heads/main" ]; then
+              echo "::error::Run the release from main (got $REF)."; exit 1
+            fi
+            tag="v$version"
+            if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+              echo "::error::$tag already exists. Bump the version in apps/desktop/package.json and src-tauri/Cargo.toml first."; exit 1
+            fi
+          else
+            tag="$REF_NAME"
+            if [ "$tag" != "v$version" ]; then
+              echo "::error::Tag $tag does not match the app version v$version."; exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: preflight
     strategy:
       fail-fast: false
       matrix:
@@ -80,8 +118,9 @@ jobs:
           PASTETENSE_GOOGLE_CLIENT_SECRET: ${{ secrets.PASTETENSE_GOOGLE_CLIENT_SECRET }}
         with:
           projectPath: apps/desktop
-          tagName: ${{ github.ref_name }}
-          releaseName: pastetense ${{ github.ref_name }}
+          tagName: ${{ needs.preflight.outputs.tag }}
+          releaseName: pastetense ${{ needs.preflight.outputs.tag }}
+          releaseCommitish: ${{ github.sha }}
           releaseBody: See the assets below to download.
           releaseDraft: true
           prerelease: false

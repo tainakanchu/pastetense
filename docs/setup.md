@@ -90,11 +90,9 @@ gh secret set APPLE_SIGNING_IDENTITY --body "pastetense Self-Signed"
 ## リリース手順
 
 1. `apps/desktop/package.json` と `apps/desktop/src-tauri/Cargo.toml` の `version` を上げてコミット。
-2. オーナーが手元でタグを打って push:
-
-   ```sh
-   git tag vX.Y.Z && git push origin vX.Y.Z
-   ```
+2. GitHub の **Actions → Release → Run workflow**（ブランチ `main`）を実行。`v<version>` のタグとドラフトを Actions が作ります。
+   - 手元でタグを push しても同じです: `git tag vX.Y.Z && git push origin vX.Y.Z`
+   - 既に存在するバージョンや、タグとバージョンの不一致は事前チェックで止まります。
 
 3. Actions（[`release.yml`](../.github/workflows/release.yml)）が macOS（Apple Silicon）/ Windows をビルドし、**ドラフト** の Release と `latest.json` を作成。
 4. GitHub 上でドラフトを確認して **Publish**。公開して初めて `releases/latest/download/latest.json` が有効になり、アプリから更新できるようになります。
