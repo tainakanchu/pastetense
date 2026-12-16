@@ -175,7 +175,7 @@ gh secret set APPLE_SIGNING_IDENTITY --body "pastetense Self-Signed"
    ```sh
    git tag v0.1.1 && git push origin v0.1.1
    ```
-3. Actions が macOS（universal）/ Windows をビルドし、**ドラフト** の Release と `latest.json` を作成
+3. Actions が macOS（Apple Silicon）/ Windows をビルドし、**ドラフト** の Release と `latest.json` を作成
 4. GitHub 上でドラフトを確認して **Publish**（公開して初めて `releases/latest/download/latest.json` が有効になり、アプリから更新可能になります）
 
 ## データとプライバシー
