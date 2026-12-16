@@ -285,7 +285,7 @@ impl SyncHandle {
                 store::del_meta(&conn, "master")
             } else {
                 // TODO: plaintext fallback (platforms without a supported OS keychain;
-                // only Linux dev builds). The history DB itself is not encrypted either.
+                // only Linux dev builds, where the history key is a plaintext file too).
                 store::set_meta(&conn, "master", &hex::encode(master))
             };
             let kind = if in_keychain { "keychain" } else { "local" };

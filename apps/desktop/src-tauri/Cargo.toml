@@ -24,7 +24,10 @@ tauri-plugin-single-instance = "2.5"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.44", features = ["bundled"] }
+# SQLCipher (history encrypted at rest, see src/atrest.rs). Crypto provider:
+# macOS CommonCrypto (system framework), Windows vendored OpenSSL (static, see
+# below), Linux (dev only) the system libcrypto.
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher"] }
 arboard = { version = "3.6", default-features = false }
 # Image history: PNG only (decode, encode, thumbnails). Tauri already builds this
 # exact crate with the same feature, so it adds no new crates.
@@ -60,6 +63,8 @@ tauri-nspanel = "2.1.1"
 tray-icon = { version = "0.27", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
+# Windows has no system crypto SQLCipher can use: build OpenSSL's libcrypto statically.
+rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"] }
 # Images: arboard reads PNG / CF_DIBV5 and writes both (macOS uses AppKit directly,
 # see platform/macos.rs, which avoids arboard's TIFF decoder).
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }

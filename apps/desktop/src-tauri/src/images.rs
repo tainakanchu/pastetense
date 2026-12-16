@@ -1,18 +1,25 @@
 //! Image history: decoding what the clipboard holds, limits, content keys,
-//! PNG files + thumbnails in `<app data>/images/`, and cleanup.
+//! encrypted PNG files + thumbnails in `<app data>/images/`, and cleanup.
 //!
 //! Images never live in SQLite: a row only carries the key, size and byte count.
-//! Files are `<key>.png` (full image) and `<key>.thumb.png` (at most
+//! Files are `<key>.png.enc` (full image) and `<key>.thumb.png.enc` (at most
 //! `THUMB_MAX` px on the long side), where `key` is 32 hex chars of
-//! SHA-256(width, height, RGBA). Images are local only (never synced).
+//! SHA-256(width, height, RGBA). Each file is `MAGIC` + 24-byte nonce +
+//! XChaCha20-Poly1305 ciphertext of the PNG, with the plaintext file name as
+//! associated data (see `ImageCipher`). Images are local only (never synced).
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::XChaCha20Poly1305;
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ImageEncoder, ImageFormat, ImageReader, Limits, RgbaImage};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+use crate::atrest::{wipe, HistoryKey};
 
 /// Larger images are not recorded (hole `too_large`).
 pub const MAX_SIDE: u32 = 8192;
@@ -22,6 +29,13 @@ pub const THUMB_MAX: u32 = 192;
 /// Hex characters of a key (128 bits).
 const KEY_LEN: usize = 32;
 const THUMB_SUFFIX: &str = ".thumb.png";
+/// Suffix of sealed files on disk.
+const ENC_SUFFIX: &str = ".enc";
+/// File header of a sealed image.
+const MAGIC: &[u8; 6] = b"PTIMG1";
+const NONCE_LEN: usize = 24;
+/// HKDF info for the image key (derived from the history key).
+const KEY_INFO: &[u8] = b"pastetense-images-v1";
 
 /// What the clipboard held, as read by `platform::read_image`.
 pub enum ClipImage {
@@ -201,36 +215,115 @@ pub fn decode_for_paste(png: &[u8]) -> Result<RgbaImage, String> {
     }
 }
 
+/// Seals image files with a key derived from the history key.
+pub struct ImageCipher {
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl ImageCipher {
+    pub fn new(history: &HistoryKey) -> Self {
+        Self {
+            key: history.derive(KEY_INFO),
+        }
+    }
+
+    fn aead(&self) -> XChaCha20Poly1305 {
+        XChaCha20Poly1305::new((&*self.key).into())
+    }
+
+    /// `MAGIC` + nonce + ciphertext. `name` (the plaintext file name) is bound
+    /// as associated data, so a thumbnail cannot be swapped for another file.
+    pub fn seal(&self, name: &str, plain: &[u8]) -> std::io::Result<Vec<u8>> {
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::fill(&mut nonce).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let ct = self
+            .aead()
+            .encrypt(
+                (&nonce).into(),
+                Payload {
+                    msg: plain,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map_err(|_| std::io::Error::other("image encryption failed"))?;
+        let mut out = Vec::with_capacity(MAGIC.len() + NONCE_LEN + ct.len());
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    pub fn open(&self, name: &str, sealed: &[u8]) -> std::io::Result<Vec<u8>> {
+        let bad = || std::io::Error::new(std::io::ErrorKind::InvalidData, "unreadable image file");
+        let rest = sealed.strip_prefix(MAGIC.as_slice()).ok_or_else(bad)?;
+        if rest.len() < NONCE_LEN + 16 {
+            return Err(bad());
+        }
+        let (nonce, ct) = rest.split_at(NONCE_LEN);
+        let nonce: &[u8; NONCE_LEN] = nonce.try_into().map_err(|_| bad())?;
+        self.aead()
+            .decrypt(
+                nonce.into(),
+                Payload {
+                    msg: ct,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map_err(|_| bad())
+    }
+}
+
+fn full_name(key: &str) -> String {
+    format!("{key}.png")
+}
+
+fn thumb_name(key: &str) -> String {
+    format!("{key}{THUMB_SUFFIX}")
+}
+
 /// `<app data>/images`.
 pub struct ImageStore {
     dir: PathBuf,
+    cipher: ImageCipher,
 }
 
 impl ImageStore {
-    pub fn new(dir: PathBuf) -> std::io::Result<Self> {
+    pub fn new(dir: PathBuf, cipher: ImageCipher) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
-        Ok(Self { dir })
+        Ok(Self { dir, cipher })
     }
 
     pub fn full_path(&self, key: &str) -> PathBuf {
-        self.dir.join(format!("{key}.png"))
+        self.dir.join(format!("{}{ENC_SUFFIX}", full_name(key)))
     }
 
     pub fn thumb_path(&self, key: &str) -> PathBuf {
-        self.dir.join(format!("{key}{THUMB_SUFFIX}"))
+        self.dir.join(format!("{}{ENC_SUFFIX}", thumb_name(key)))
     }
 
-    /// Writes both files (temp + rename, so a reader never sees half a file).
+    /// Seals and writes both files (temp + rename, so a reader never sees half a file).
     pub fn write(&self, key: &str, enc: &Encoded) -> std::io::Result<()> {
-        write_atomic(&self.full_path(key), &enc.png)?;
-        write_atomic(&self.thumb_path(key), &enc.thumb)
+        let full = self.cipher.seal(&full_name(key), &enc.png)?;
+        let thumb = self.cipher.seal(&thumb_name(key), &enc.thumb)?;
+        write_atomic(&self.full_path(key), &full)?;
+        write_atomic(&self.thumb_path(key), &thumb)
     }
 
+    /// The full PNG, decrypted in memory (only for pasting).
     pub fn read_png(&self, key: &str) -> std::io::Result<Vec<u8>> {
         if !is_key(key) {
             return Err(std::io::Error::other("invalid image key"));
         }
-        std::fs::read(self.full_path(key))
+        let sealed = std::fs::read(self.full_path(key))?;
+        self.cipher.open(&full_name(key), &sealed)
+    }
+
+    /// The thumbnail PNG for a request path of the image scheme, decrypted in
+    /// memory. Only `/<key>.thumb.png` is served; anything else is refused.
+    pub fn serve_thumb(&self, request_path: &str) -> Option<Vec<u8>> {
+        let key = thumb_key(request_path)?;
+        let sealed = std::fs::read(self.thumb_path(key)).ok()?;
+        self.cipher.open(&thumb_name(key), &sealed).ok()
     }
 
     fn remove(&self, key: &str) {
@@ -260,8 +353,36 @@ impl ImageStore {
         Ok(keys.len())
     }
 
+    /// At startup, before `cleanup_orphans`: seals the plaintext files of
+    /// earlier versions (`<key>.png`, `<key>.thumb.png`) and wipes the
+    /// originals. Safe to interrupt: a file is only wiped once its sealed
+    /// copy is in place, and a half-done pair is simply sealed again.
+    pub fn migrate_plaintext(&self) -> std::io::Result<usize> {
+        let mut n = 0;
+        for entry in std::fs::read_dir(&self.dir)?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let (key, sealed_path) = if let Some(k) = name.strip_suffix(THUMB_SUFFIX) {
+                (k, self.thumb_path(k))
+            } else if let Some(k) = name.strip_suffix(".png") {
+                (k, self.full_path(k))
+            } else {
+                continue;
+            };
+            if !is_key(key) || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let plain = std::fs::read(entry.path())?;
+            write_atomic(&sealed_path, &self.cipher.seal(name, &plain)?)?;
+            wipe(&entry.path());
+            n += 1;
+        }
+        Ok(n)
+    }
+
     /// At startup: removes files no row refers to (crash between writing files
     /// and inserting the row, leftovers of an interrupted sweep, temp files).
+    /// Anything that is not a sealed file may hold plaintext and is overwritten first.
     pub fn cleanup_orphans(&self, conn: &Connection) -> rusqlite::Result<usize> {
         self.sweep(conn)?;
         let Ok(dir) = std::fs::read_dir(&self.dir) else {
@@ -277,27 +398,33 @@ impl ImageStore {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let keep = file_key(name).is_some_and(|k| known.contains(k));
-            if !keep
-                && entry.file_type().is_ok_and(|t| t.is_file())
-                && std::fs::remove_file(entry.path()).is_ok()
-            {
-                n += 1;
+            if keep || !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
             }
+            if name.ends_with(ENC_SUFFIX) {
+                if std::fs::remove_file(entry.path()).is_err() {
+                    continue;
+                }
+            } else {
+                wipe(&entry.path());
+            }
+            n += 1;
         }
         Ok(n)
     }
-
-    /// Resolves a request path of the thumbnail scheme to a file in this
-    /// directory. Only `<key>.thumb.png` is served; anything else is refused.
-    pub fn resolve_thumb(&self, request_path: &str) -> Option<PathBuf> {
-        let name = request_path.strip_prefix('/').unwrap_or(request_path);
-        let key = name.strip_suffix(THUMB_SUFFIX)?;
-        is_key(key).then(|| self.thumb_path(key))
-    }
 }
 
-/// `<key>.png` / `<key>.thumb.png` → key.
+/// Request path of the thumbnail scheme → image key. Only `/<key>.thumb.png`
+/// (one path segment, lowercase hex key) is accepted.
+pub fn thumb_key(request_path: &str) -> Option<&str> {
+    let name = request_path.strip_prefix('/').unwrap_or(request_path);
+    let key = name.strip_suffix(THUMB_SUFFIX)?;
+    is_key(key).then_some(key)
+}
+
+/// `<key>.png.enc` / `<key>.thumb.png.enc` → key.
 fn file_key(name: &str) -> Option<&str> {
+    let name = name.strip_suffix(ENC_SUFFIX)?;
     let key = name
         .strip_suffix(THUMB_SUFFIX)
         .or_else(|| name.strip_suffix(".png"))?;
@@ -412,15 +539,20 @@ pub mod tests {
         assert_eq!(t.rgba.dimensions(), (192, 144));
     }
 
+    pub fn store_in(dir: &Path) -> ImageStore {
+        ImageStore::new(
+            dir.join("images"),
+            ImageCipher::new(&crate::atrest::tests::test_key()),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn thumb_paths_are_validated() {
         let dir = tempfile::tempdir().unwrap();
-        let store = ImageStore::new(dir.path().join("images")).unwrap();
+        let store = store_in(dir.path());
         let key = "0123456789abcdef0123456789abcdef";
-        assert_eq!(
-            store.resolve_thumb(&format!("/{key}.thumb.png")),
-            Some(store.thumb_path(key))
-        );
+        assert_eq!(thumb_key(&format!("/{key}.thumb.png")), Some(key));
         for bad in [
             "/../history.sqlite3",
             "/..%2Fhistory.sqlite3",
@@ -436,8 +568,108 @@ pub mod tests {
             &format!("/{key}.thumb.png?x=1"),
             &format!("/{}.thumb.png", "z".repeat(32)),
         ] {
-            assert_eq!(store.resolve_thumb(bad), None, "{bad}");
+            assert_eq!(thumb_key(bad), None, "{bad}");
+            assert_eq!(store.serve_thumb(bad), None, "{bad}");
         }
         assert!(store.read_png("../x").is_err());
+    }
+
+    fn stored(store: &ImageStore, img: &RgbaImage) -> (String, Encoded) {
+        let Prepared::Image(d) = prepare(ClipImage::Png(png_of(img))) else {
+            panic!()
+        };
+        let key = d.key.clone();
+        let enc = encode(d).unwrap();
+        store.write(&key, &enc).unwrap();
+        (key, enc)
+    }
+
+    #[test]
+    fn files_are_sealed_and_served_decrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let (key, enc) = stored(&store, &sample(300, 200, 3));
+        let raw = std::fs::read(store.full_path(&key)).unwrap();
+        assert!(raw.starts_with(b"PTIMG1"));
+        assert!(image::load_from_memory(&raw).is_err(), "not a PNG on disk");
+        assert!(!raw.windows(4).any(|w| w == b"IHDR"));
+        let raw_thumb = std::fs::read(store.thumb_path(&key)).unwrap();
+        assert!(image::load_from_memory(&raw_thumb).is_err());
+
+        // Paste path: the full PNG; scheme handler: the thumbnail PNG.
+        assert_eq!(store.read_png(&key).unwrap(), enc.png);
+        let served = store.serve_thumb(&format!("/{key}.thumb.png")).unwrap();
+        assert_eq!(served, enc.thumb);
+        assert_eq!(image::load_from_memory(&served).unwrap().width(), 192);
+
+        // Wrong key, tampering, or a swapped file are all refused.
+        let other = ImageStore::new(
+            dir.path().join("images"),
+            ImageCipher::new(&crate::atrest::HistoryKey::generate().unwrap()),
+        )
+        .unwrap();
+        assert!(other.read_png(&key).is_err());
+        assert_eq!(other.serve_thumb(&format!("/{key}.thumb.png")), None);
+        let mut tampered = raw.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        std::fs::write(store.full_path(&key), &tampered).unwrap();
+        assert!(store.read_png(&key).is_err());
+        std::fs::write(store.full_path(&key), &raw_thumb).unwrap();
+        assert!(
+            store.read_png(&key).is_err(),
+            "thumbnail cannot pose as the full image"
+        );
+    }
+
+    #[test]
+    fn plaintext_files_are_migrated_and_orphans_wiped() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let img = sample(400, 100, 4);
+        let Prepared::Image(d) = prepare(ClipImage::Png(png_of(&img))) else {
+            panic!()
+        };
+        let key = d.key.clone();
+        let enc = encode(d).unwrap();
+        // As 0.1.0 wrote them, plus an orphan and a stray temp file.
+        let root = dir.path().join("images");
+        std::fs::write(root.join(format!("{key}.png")), &enc.png).unwrap();
+        std::fs::write(root.join(format!("{key}.thumb.png")), &enc.thumb).unwrap();
+        let orphan = "ffffffffffffffffffffffffffffffff";
+        std::fs::write(root.join(format!("{orphan}.png")), &enc.png).unwrap();
+        std::fs::write(root.join(format!("{key}.tmp")), &enc.png).unwrap();
+
+        assert_eq!(store.migrate_plaintext().unwrap(), 3);
+        assert_eq!(store.migrate_plaintext().unwrap(), 0, "idempotent");
+        assert_eq!(store.read_png(&key).unwrap(), enc.png);
+        assert_eq!(
+            store.serve_thumb(&format!("/{key}.thumb.png")).unwrap(),
+            enc.thumb
+        );
+
+        let c = crate::db::open_in_memory().unwrap();
+        crate::db::save_image(
+            &c,
+            &crate::db::NewImage {
+                key: &key,
+                hash: 1,
+                width: 400,
+                height: 100,
+                bytes: enc.png.len() as i64,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(store.cleanup_orphans(&c).unwrap(), 2);
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [format!("{key}.png.enc"), format!("{key}.thumb.png.enc")]
+        );
     }
 }

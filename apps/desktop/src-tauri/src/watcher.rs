@@ -684,7 +684,8 @@ mod tests {
         let path = dir.path().join("history.sqlite3");
         let held = SecretHold::default();
         {
-            let c = db::open(&path).unwrap();
+            // Unencrypted, so the scan below can see what was stored.
+            let c = db::open_unencrypted(&path).unwrap();
             sync::store::set_emitting(&c, true).unwrap();
             let mut g = HoleGate::default();
             let out = capture_concealed(&c, &mut g, &held, secret(), 120_000, 100, 1_000).unwrap();
@@ -744,10 +745,14 @@ mod tests {
     fn env() -> Env {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("images");
-        let c = db::open(&dir.path().join("history.sqlite3")).unwrap();
+        let c = db::open(
+            &dir.path().join("history.sqlite3"),
+            &crate::atrest::tests::test_key(),
+        )
+        .unwrap();
         sync::store::set_emitting(&c, true).unwrap();
         Env {
-            store: ImageStore::new(root.clone()).unwrap(),
+            store: crate::images::tests::store_in(dir.path()),
             root,
             _dir: dir,
             db: Mutex::new(c),
@@ -803,12 +808,16 @@ mod tests {
             .to_string();
         assert_eq!(
             e.files(),
-            [format!("{key}.png"), format!("{key}.thumb.png")]
+            [format!("{key}.png.enc"), format!("{key}.thumb.png.enc")]
         );
-        let png = std::fs::read(e.store.full_path(&key)).unwrap();
+        // Sealed on disk; the PNG only exists in memory.
+        let raw = std::fs::read(e.store.full_path(&key)).unwrap();
+        assert!(image::load_from_memory(&raw).is_err());
+        let png = e.store.read_png(&key).unwrap();
         assert_eq!(info.bytes, png.len() as i64);
         let thumb =
-            image::load_from_memory(&std::fs::read(e.store.thumb_path(&key)).unwrap()).unwrap();
+            image::load_from_memory(&e.store.serve_thumb(&format!("/{key}.thumb.png")).unwrap())
+                .unwrap();
         assert_eq!((thumb.width(), thumb.height()), (192, 108));
         // Nothing in SQLite but metadata.
         let content: String =
@@ -907,9 +916,9 @@ mod tests {
         let keep = e.files();
         let orphan = "ffffffffffffffffffffffffffffffff";
         for name in [
-            format!("{orphan}.png"),
-            format!("{orphan}.thumb.png"),
-            format!("{orphan}.tmp"),
+            format!("{orphan}.png.enc"),
+            format!("{orphan}.thumb.png.enc"),
+            format!("{orphan}.png.tmp"),
             "notes.txt".to_string(),
         ] {
             std::fs::write(e.root.join(name), b"x").unwrap();

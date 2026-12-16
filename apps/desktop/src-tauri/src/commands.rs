@@ -62,6 +62,12 @@ pub async fn list_items(
     Ok(entries)
 }
 
+/// A message the UI shows once (see `db::set_notice`).
+#[tauri::command]
+pub async fn take_notice(state: State<'_, AppState>) -> CmdResult<Option<String>> {
+    db::take_notice(&state.db()).map_err(err)
+}
+
 #[tauri::command]
 pub async fn paste_item(
     app: AppHandle,

@@ -5,6 +5,7 @@ use std::path::Path;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::atrest::{apply_key, HistoryKey};
 use crate::sync::SyncMode;
 
 /// Texts larger than this (in bytes) are not stored.
@@ -167,7 +168,7 @@ pub enum Saved {
     Bumped(i64),
 }
 
-const SCHEMA: &str = r#"
+pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS items (
     id           INTEGER PRIMARY KEY,
     content      TEXT    NOT NULL,
@@ -210,21 +211,38 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 "#;
 
-pub fn open(path: &Path) -> rusqlite::Result<Connection> {
+/// Opens the encrypted history (SQLCipher; see `crate::atrest`). The key is
+/// applied and checked before anything else touches the file.
+pub fn open(path: &Path, key: &HistoryKey) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
+    apply_key(&conn, key)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     init(conn)
 }
 
+/// A history that only lives in memory (tests, and runs without a usable keychain).
+pub fn open_memory() -> rusqlite::Result<Connection> {
+    init(Connection::open_in_memory()?)
+}
+
 #[cfg(test)]
 pub fn open_in_memory() -> rusqlite::Result<Connection> {
-    init(Connection::open_in_memory()?)
+    open_memory()
+}
+
+/// Unencrypted file database, for tests that scan the files for content.
+#[cfg(test)]
+pub fn open_unencrypted(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    init(conn)
 }
 
 fn init(conn: Connection) -> rusqlite::Result<Connection> {
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     // Keep the page cache small (KiB when negative); the data set is tiny.
     conn.pragma_update(None, "cache_size", -512)?;
+    // Temporary tables / sort spills never reach the disk unencrypted.
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.execute_batch(SCHEMA)?;
     conn.execute_batch(crate::sync::store::SCHEMA)?;
@@ -610,9 +628,31 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// A message for the UI to show once (e.g. the history was reset because its
+/// key was gone). Kept in the database so it survives a quit before the panel opens.
+pub fn set_notice(conn: &Connection, text: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('notice', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [text],
+    )?;
+    Ok(())
+}
+
+/// Returns the pending notice and forgets it.
+pub fn take_notice(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "DELETE FROM settings WHERE key = 'notice' RETURNING value",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atrest::tests::test_key;
 
     fn ids(items: &[Item]) -> Vec<i64> {
         items.iter().map(|i| i.id).collect()
@@ -907,6 +947,7 @@ mod tests {
         {
             // Schema as shipped before images.
             let c = Connection::open(&path).unwrap();
+            apply_key(&c, &test_key()).unwrap();
             c.execute_batch(SCHEMA).unwrap();
             c.execute(
                 "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
@@ -915,7 +956,7 @@ mod tests {
             )
             .unwrap();
         }
-        let c = open(&path).unwrap();
+        let c = open(&path, &test_key()).unwrap();
         let items = list(&c, "", 10).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].content_type, ContentType::Text);
@@ -923,7 +964,7 @@ mod tests {
         assert_eq!(list(&c, "old", 10).unwrap().len(), 1, "FTS still works");
         drop(c);
         // Opening again is a no-op.
-        open(&path).unwrap();
+        open(&path, &test_key()).unwrap();
     }
 
     #[test]
@@ -956,6 +997,17 @@ mod tests {
         assert!(v[1].get("image").is_none());
         // Text search never returns images.
         assert_eq!(kinds(&list_entries(&c, "t", 10).unwrap()), ["i:t"]);
+    }
+
+    #[test]
+    fn notice_is_taken_once() {
+        let c = open_in_memory().unwrap();
+        assert_eq!(take_notice(&c).unwrap(), None);
+        set_notice(&c, "a").unwrap();
+        set_notice(&c, "b").unwrap();
+        assert_eq!(take_notice(&c).unwrap().as_deref(), Some("b"));
+        assert_eq!(take_notice(&c).unwrap(), None);
+        assert_eq!(load_settings(&c).unwrap(), Settings::default());
     }
 
     #[test]
