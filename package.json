@@ -2,7 +2,7 @@
   "name": "pastetense-workspace",
   "private": true,
   "license": "MIT",
-  "packageManager": "pnpm@10.28.0",
+  "packageManager": "pnpm@12.29.0",
   "scripts": {
     "dev": "pnpm --filter desktop tauri dev",
     "tauri": "pnpm --filter desktop tauri",
