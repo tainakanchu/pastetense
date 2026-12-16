@@ -57,7 +57,7 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "REPLACE_WITH_UPDATER_PUBLIC_KEY",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IENBN0VDMjJERkIzRjg3RjgKUldUNGh6LzdMY0oreW0rZ1VEWU1FK0c4VVN2M1owUjJ4RlRFc2xVYWxRaVFMbHVtb1daT0ljZzcK",
       "endpoints": [
         "https://github.com/tainakanchu/pastetense/releases/latest/download/latest.json"
       ],
