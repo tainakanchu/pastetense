@@ -9,7 +9,7 @@ pastetense の端末間「即時同期」用の中継サーバーです。Cloudf
 
 ## デプロイ
 
-前提: Cloudflare アカウント（無料プランで可）、Node.js 22+、pnpm。
+前提: Cloudflare アカウント（無料プランで可）、Node.js 26+、pnpm。
 
 ```sh
 pnpm i                                   # リポジトリのルートで

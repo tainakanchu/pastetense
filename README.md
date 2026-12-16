@@ -90,7 +90,7 @@ Drive 同期には Google の OAuth クライアント ID が必要です。リ�
 
 ## 開発
 
-必要: Node.js 22+, pnpm, Rust (stable)。Linux は Tauri の依存（`libwebkit2gtk-4.1-dev` など）も必要。
+必要: Node.js 26+, pnpm, Rust (stable)。Linux は Tauri の依存（`libwebkit2gtk-4.1-dev` など）も必要。
 
 ```sh
 pnpm i

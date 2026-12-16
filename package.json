@@ -10,5 +10,8 @@
     "test": "pnpm -r test",
     "build": "pnpm --filter desktop build",
     "relay:dev": "pnpm --filter sync-relay dev"
+  },
+  "engines": {
+    "node": ">=26"
   }
 }
