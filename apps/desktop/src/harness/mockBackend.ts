@@ -191,6 +191,7 @@ let settings: Settings = {
   recordImages: true,
   axHintDismissed: false,
   restoreClipboard: scenario === "settings-restore",
+  syncImages: scenario === "settings-images",
   excludedApps:
     scenario === "settings-excluded"
       ? [

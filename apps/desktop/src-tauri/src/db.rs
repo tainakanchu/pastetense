@@ -151,6 +151,9 @@ pub struct Settings {
     /// Apps whose copies are never read nor recorded (holes `excluded`).
     #[serde(default)]
     pub excluded_apps: Vec<App>,
+    /// Sync images too (Drive only; off by default).
+    #[serde(default)]
+    pub sync_images: bool,
 }
 
 impl Default for Settings {
@@ -168,6 +171,7 @@ impl Default for Settings {
             ax_hint_dismissed: false,
             restore_clipboard: false,
             excluded_apps: Vec::new(),
+            sync_images: false,
         }
     }
 }
@@ -342,6 +346,13 @@ pub fn save_image(conn: &Connection, img: &NewImage<'_>, now: i64) -> rusqlite::
         params![img.hash, now, img.key, img.width, img.height, img.bytes],
     )?;
     Ok(Saved::Inserted(conn.last_insert_rowid()))
+}
+
+/// Lets `ImageStore::sweep` remove the files of `key` unless a row still uses them
+/// (image files written for a row that was not inserted after all).
+pub fn trash_image_key(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    conn.execute("INSERT OR IGNORE INTO image_trash (key) VALUES (?1)", [key])?;
+    Ok(())
 }
 
 /// Delete unpinned items beyond `max` (most recently used are kept), then prune
@@ -609,6 +620,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "ax_hint_dismissed" => s.ax_hint_dismissed = v == "1",
             "restore_clipboard" => s.restore_clipboard = v == "1",
             "excluded_apps" => s.excluded_apps = serde_json::from_str(&v).unwrap_or_default(),
+            "sync_images" => s.sync_images = v == "1",
             _ => {}
         }
     }
@@ -629,6 +641,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("record_images", flag(s.record_images)),
         ("ax_hint_dismissed", flag(s.ax_hint_dismissed)),
         ("restore_clipboard", flag(s.restore_clipboard)),
+        ("sync_images", flag(s.sync_images)),
         (
             "excluded_apps",
             serde_json::to_string(&s.excluded_apps).unwrap_or_else(|_| "[]".into()),
@@ -820,6 +833,7 @@ mod tests {
                     name: "KeePass「パスワード」".into(),
                 },
             ],
+            sync_images: true,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);

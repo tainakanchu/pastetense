@@ -94,9 +94,10 @@ pub async fn paste_item(
             .ok_or("項目が見つかりません")?;
         let now = now_ms();
         db::touch(&conn, id, now).map_err(err)?;
-        if let Payload::Text(text) = &payload {
-            // Images are local only: never a sync op.
-            queued(&state, sync_store::record_add(&conn, text, now));
+        match &payload {
+            Payload::Text(text) => queued(&state, sync_store::record_add(&conn, text, now)),
+            // Only with image sync on (otherwise images stay local).
+            Payload::Image { key } => queued(&state, sync_store::record_add_image(&conn, key, now)),
         }
         payload
     };

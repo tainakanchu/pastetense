@@ -8,6 +8,7 @@ use std::time::Duration;
 pub enum Method {
     Get,
     Post,
+    Put,
     Delete,
 }
 
@@ -50,10 +51,12 @@ impl Request {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
+    /// The `Location` header (Drive resumable upload sessions).
+    pub location: Option<String>,
 }
 
 impl Response {
@@ -98,21 +101,28 @@ impl Http for ReqwestHttp {
         let method = match req.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
             Method::Delete => reqwest::Method::DELETE,
         };
         let mut b = self.client.request(method, &req.url);
         for (k, v) in req.headers {
             b = b.header(k, v);
         }
-        if !req.body.is_empty() || req.method == Method::Post {
+        if !req.body.is_empty() || matches!(req.method, Method::Post | Method::Put) {
             b = b.body(req.body);
         }
         let res = b.send().await.map_err(|e| format!("通信エラー: {e}"))?;
         let status = res.status().as_u16();
+        let location = res
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         let body = res.bytes().await.map_err(|e| format!("通信エラー: {e}"))?;
         Ok(Response {
             status,
             body: body.to_vec(),
+            location,
         })
     }
 }

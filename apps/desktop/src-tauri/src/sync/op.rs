@@ -5,6 +5,10 @@
 //! - `pinned`: last-writer-wins by HLC (`Pin`, and `Delete` → false)
 //! - `used_at`: max of all `Add.used_at` (a max-register: last use wins)
 //!
+//! Texts (`Add`) and images (`AddImage`, opt-in) follow the same rules; an
+//! image's id is its content key and its pixels travel separately as an
+//! encrypted blob (Drive only, see `gdrive.rs`).
+//!
 //! Every rule is a max over a total order, so applying the same set of ops in
 //! any order, any number of times, yields the same state.
 
@@ -126,6 +130,17 @@ pub enum OpKind {
         /// Wall-clock ms of the use (max-register; normally the HLC wall time).
         used: i64,
     },
+    /// Capture / re-use of an image. `id` is the image's content key
+    /// (`images::content_key`); the PNG is the blob `Keys::blob_id(id)`.
+    #[serde(rename = "img")]
+    AddImage {
+        id: String,
+        w: u32,
+        h: u32,
+        /// Size of the PNG.
+        bytes: i64,
+        used: i64,
+    },
     Pin {
         id: String,
         pinned: bool,
@@ -133,6 +148,13 @@ pub enum OpKind {
     Delete {
         id: String,
     },
+}
+
+/// What a live item looks like, to re-create its `Add` / `AddImage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Content<'a> {
+    Text(&'a str),
+    Image { w: u32, h: u32, bytes: i64 },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,18 +169,30 @@ pub struct Op {
 impl Op {
     pub fn id(&self) -> &str {
         match &self.kind {
-            OpKind::Add { id, .. } | OpKind::Pin { id, .. } | OpKind::Delete { id } => id,
+            OpKind::Add { id, .. }
+            | OpKind::AddImage { id, .. }
+            | OpKind::Pin { id, .. }
+            | OpKind::Delete { id } => id,
         }
     }
 
-    /// Basic sanity: an Add's id must match its text.
+    /// Basic sanity: an Add's id must match its text; an image's id is a
+    /// content key and its size within the sync limits.
     pub fn validate(&self) -> Result<(), String> {
-        if let OpKind::Add { id, text, .. } = &self.kind {
-            if item_id(text) != *id {
-                return Err("add: id does not match text".into());
+        match &self.kind {
+            OpKind::Add { id, text, .. } if item_id(text) != *id => {
+                Err("add: id does not match text".into())
             }
+            OpKind::AddImage {
+                id, w, h, bytes, ..
+            } if !crate::images::is_key(id)
+                || !crate::images::within_limits(*w, *h)
+                || !(1..=super::store::SYNC_MAX_IMAGE_BYTES as i64).contains(bytes) =>
+            {
+                Err("image: bad id or size".into())
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 }
 
@@ -214,7 +248,7 @@ impl ItemState {
         let was_pinned = self.pinned.as_ref().map(|(_, p)| *p);
         let mut change = Change::default();
         match &op.kind {
-            OpKind::Add { used, .. } => {
+            OpKind::Add { used, .. } | OpKind::AddImage { used, .. } => {
                 lww(&mut self.live, &op.hlc, true);
                 if *used > self.used_at {
                     self.used_at = *used;
@@ -240,14 +274,24 @@ impl ItemState {
 
     /// Ops that recreate this state on another replica (keeping original HLCs,
     /// so re-sending never overrides newer information).
-    pub fn to_ops(&self, id: &str, text: Option<&str>) -> Vec<Op> {
+    pub fn to_ops(&self, id: &str, content: Option<Content<'_>>) -> Vec<Op> {
         let mut ops = Vec::new();
-        match (&self.live, text) {
-            (Some((hlc, true)), Some(text)) => ops.push(Op {
+        match (&self.live, content) {
+            (Some((hlc, true)), Some(Content::Text(text))) => ops.push(Op {
                 hlc: hlc.clone(),
                 kind: OpKind::Add {
                     id: id.into(),
                     text: text.into(),
+                    used: self.used_at,
+                },
+            }),
+            (Some((hlc, true)), Some(Content::Image { w, h, bytes })) => ops.push(Op {
+                hlc: hlc.clone(),
+                kind: OpKind::AddImage {
+                    id: id.into(),
+                    w,
+                    h,
+                    bytes,
                     used: self.used_at,
                 },
             }),
@@ -285,8 +329,10 @@ pub mod tests {
     impl Replica {
         fn apply(&mut self, op: &Op) {
             let entry = self.items.entry(op.id().to_string()).or_default();
-            if let OpKind::Add { text, .. } = &op.kind {
-                entry.1 = Some(text.clone());
+            match &op.kind {
+                OpKind::Add { text, .. } => entry.1 = Some(text.clone()),
+                OpKind::AddImage { id, .. } => entry.1 = Some(format!("img:{id}")),
+                _ => {}
             }
             entry.0.apply(op);
         }
@@ -507,7 +553,7 @@ pub mod tests {
             s.apply(&op);
         }
         let mut copy = ItemState::default();
-        for op in s.to_ops(&item_id("s"), Some("s")) {
+        for op in s.to_ops(&item_id("s"), Some(Content::Text("s"))) {
             copy.apply(&op);
         }
         assert_eq!(copy, s);
@@ -533,5 +579,113 @@ pub mod tests {
             *text = "tampered".into();
         }
         assert!(bad.validate().is_err());
+    }
+
+    pub const IMG: &str = "00112233445566778899aabbccddeeff";
+
+    pub fn add_image(id: &str, h: Hlc) -> Op {
+        Op {
+            kind: OpKind::AddImage {
+                id: id.into(),
+                w: 640,
+                h: 360,
+                bytes: 12_345,
+                used: h.wall as i64,
+            },
+            hlc: h,
+        }
+    }
+
+    #[test]
+    fn image_ops_merge_like_texts() {
+        let img = |id: &str, pinned: bool, h| Op {
+            hlc: h,
+            kind: OpKind::Pin {
+                id: id.into(),
+                pinned,
+            },
+        };
+        let del_img = |id: &str, h| Op {
+            hlc: h,
+            kind: OpKind::Delete { id: id.into() },
+        };
+        let other = "ffeeddccbbaa99887766554433221100";
+        let ops = vec![
+            add_image(IMG, hlc(100, 0, "aa")),
+            add_image(IMG, hlc(101, 0, "bb")), // same image on two devices
+            img(IMG, true, hlc(105, 0, "bb")),
+            add_image(other, hlc(102, 0, "aa")),
+            del_img(other, hlc(110, 0, "bb")), // tombstone wins over the older add
+            add("text", hlc(103, 0, "cc")),
+        ];
+        let mut reference = Replica::default();
+        for op in &ops {
+            reference.apply(op);
+        }
+        let expected = reference.view();
+        assert_eq!(expected.len(), 2);
+        assert!(expected.contains(&(format!("img:{IMG}"), true, 101)));
+        let mut rng = Lcg(7);
+        for _ in 0..200 {
+            let mut shuffled = ops.clone();
+            rng.shuffle(&mut shuffled);
+            let mut r = Replica::default();
+            for op in &shuffled {
+                r.apply(op);
+                r.apply(op);
+            }
+            assert_eq!(r.view(), expected);
+        }
+        // A newer copy of the deleted image resurrects it; snapshots recreate it.
+        let mut s = ItemState::default();
+        for op in [&ops[3], &ops[4]] {
+            s.apply(op);
+        }
+        assert!(s.apply(&add_image(other, hlc(120, 0, "aa"))).resurrected);
+        let content = Content::Image {
+            w: 640,
+            h: 360,
+            bytes: 12_345,
+        };
+        let mut copy = ItemState::default();
+        let re = s.to_ops(other, Some(content));
+        assert!(matches!(re[0].kind, OpKind::AddImage { .. }));
+        for op in re {
+            copy.apply(&op);
+        }
+        assert_eq!(copy, s);
+    }
+
+    #[test]
+    fn image_op_json_and_validate() {
+        let op = add_image(IMG, hlc(7, 1, "0123456789abcdef"));
+        let json = serde_json::to_string(&op).unwrap();
+        assert!(json.contains(r#""k":"img""#), "{json}");
+        let back: Op = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, op);
+        assert!(back.validate().is_ok());
+        let bad = |id: &str, w: u32, bytes: i64| {
+            Op {
+                hlc: hlc(7, 1, "d"),
+                kind: OpKind::AddImage {
+                    id: id.into(),
+                    w,
+                    h: 360,
+                    bytes,
+                    used: 7,
+                },
+            }
+            .validate()
+            .is_err()
+        };
+        assert!(!bad(IMG, 640, 1));
+        assert!(bad("../etc/passwd", 640, 1));
+        assert!(bad("00112233445566778899AABBCCDDEEFF", 640, 1));
+        assert!(bad(IMG, 0, 1));
+        assert!(bad(IMG, 9000, 1));
+        let max = crate::sync::store::SYNC_MAX_IMAGE_BYTES as i64;
+        assert!(!bad(IMG, 640, max));
+        assert!(bad(IMG, 640, max + 1));
+        assert!(bad(IMG, 640, 0));
     }
 }

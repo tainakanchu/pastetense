@@ -36,7 +36,8 @@ pub struct AppState {
     pub secret_hold_secs: AtomicU32,
     concealed_self_write: Mutex<Option<Instant>>,
     pub record_images: AtomicBool,
-    pub images: ImageStore,
+    /// Shared with sync (downloaded images are written here).
+    pub images: Arc<ImageStore>,
     /// When we last wrote an image to the clipboard (its re-read pixels may
     /// differ, e.g. colour space, so it is matched by time, not content).
     image_self_write: Mutex<Option<Instant>>,
@@ -62,8 +63,9 @@ impl AppState {
         on_remote_change: OnChange,
     ) -> Self {
         let db = Arc::new(Mutex::new(conn));
+        let images = Arc::new(images);
         Self {
-            sync: SyncHandle::new(db.clone(), on_remote_change),
+            sync: SyncHandle::new(db.clone(), on_remote_change).with_images(images.clone()),
             db,
             paused: AtomicBool::new(settings.paused),
             max_items: AtomicU32::new(settings.max_items),

@@ -148,7 +148,11 @@ export function SettingsView({ onBack, onCleared }: Props) {
             <label className="field toggle">
               <span>
                 画像も記録する
-                <span className="field-hint">この端末だけに保存します（同期しません）</span>
+                <span className="field-hint">
+                  {settings.syncImages && settings.syncMode.startsWith("gdrive")
+                    ? "端末間同期でも送ります（10 MB まで）"
+                    : "この端末だけに保存します"}
+                </span>
               </span>
               <input
                 type="checkbox"

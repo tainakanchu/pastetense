@@ -16,6 +16,12 @@
 //! base, it asks the engine for a snapshot of its state (`resync_requested`),
 //! writes it as a new base file and deletes its older files. Readers skip
 //! files that vanished; per-device sequence numbers dedupe the rest.
+//!
+//! Image blobs (image sync): `v1.<group_id>.blob.<blob_id>` with
+//! `appProperties` `t=blob`, `g`, `d` (uploader) and `blob`. One file per
+//! image, created only if no file of that name exists (same image on two
+//! devices = one blob), downloaded on demand, deleted only by its uploader.
+//! Batch readers ignore them (no `v`/`s`/`e`).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -35,6 +41,8 @@ pub const LOGIN_REQUIRED: &str = "ログインが必要です";
 const API: &str = "https://www.googleapis.com/drive/v3";
 const UPLOAD: &str = "https://www.googleapis.com/upload/drive/v3/files";
 const DOWNLOADS_PER_RECV: usize = 16;
+/// Larger bodies (image blobs) use a resumable upload: multipart is meant for small files.
+const MULTIPART_MAX: usize = 4 * 1024 * 1024;
 const ERR_BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy)]
@@ -359,6 +367,39 @@ impl<H: Http> GoogleDrive<H> {
     }
 }
 
+#[derive(Deserialize)]
+struct Created {
+    id: String,
+}
+
+impl<H: Http> GoogleDrive<H> {
+    /// Resumable upload: start a session with the metadata, then PUT the body
+    /// to the session URL Google returns (only ever on its upload endpoint).
+    async fn create_resumable(&self, meta: Vec<u8>, body: Vec<u8>) -> DResult<String> {
+        let url = url_with(UPLOAD, &[("uploadType", "resumable"), ("fields", "id")]);
+        let len = body.len().to_string();
+        let r = self
+            .call(|| {
+                Request::new(Method::Post, url.clone())
+                    .header("x-upload-content-type", "application/octet-stream")
+                    .header("x-upload-content-length", len.clone())
+                    .body("application/json; charset=UTF-8", meta.clone())
+            })
+            .await?;
+        let session = r
+            .location
+            .filter(|l| l.starts_with(&format!("{UPLOAD}?")))
+            .ok_or_else(|| DriveError::Other("Drive: アップロードを開始できません".into()))?;
+        let r = self
+            .call(|| {
+                Request::new(Method::Put, session.clone())
+                    .body("application/octet-stream", body.clone())
+            })
+            .await?;
+        Ok(parse::<Created>(&r)?.id)
+    }
+}
+
 impl<H: Http> DriveApi for GoogleDrive<H> {
     async fn start_page_token(&self) -> DResult<String> {
         #[derive(Deserialize)]
@@ -446,16 +487,15 @@ impl<H: Http> DriveApi for GoogleDrive<H> {
             parents: [&'a str; 1],
             app_properties: HashMap<&'a str, &'a str>,
         }
-        #[derive(Deserialize)]
-        struct Created {
-            id: String,
-        }
         let meta = serde_json::to_vec(&Meta {
             name,
             parents: ["appDataFolder"],
             app_properties: props.iter().map(|(k, v)| (*k, v.as_str())).collect(),
         })
         .map_err(|e| DriveError::Other(e.to_string()))?;
+        if body.len() > MULTIPART_MAX {
+            return self.create_resumable(meta, body).await;
+        }
         let mut rnd = [0u8; 12];
         getrandom::fill(&mut rnd).map_err(|e| DriveError::Other(e.to_string()))?;
         let boundary = format!("pastetense-{}", hex::encode(rnd));
@@ -529,6 +569,14 @@ fn is_device_id(s: &str) -> bool {
 
 pub fn file_name(group: &str, device: &str, start: u64, end: u64) -> String {
     format!("v1.{group}.{device}.{start}-{end}.bin")
+}
+
+pub fn blob_name(group: &str, blob: &str) -> String {
+    format!("v1.{group}.blob.{blob}")
+}
+
+fn is_blob(m: &FileMeta) -> bool {
+    m.props.get("t").map(String::as_str) == Some("blob")
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -616,9 +664,19 @@ impl<A: DriveApi> GDriveTransport<A> {
             .filter_map(Batch::from_meta)
             .filter(|b| b.device == self.device)
             .partition(|b| b.group == self.group);
-        for b in other_groups {
+        // Blobs this device uploaded for a previous group.
+        let old_blobs = mine.iter().filter(|m| {
+            is_blob(m)
+                && m.props.get("d") == Some(&self.device)
+                && m.props.get("g") != Some(&self.group)
+        });
+        let old = other_groups
+            .iter()
+            .map(|b| b.id.as_str())
+            .chain(old_blobs.map(|m| m.id.as_str()));
+        for id in old {
             // Passphrase changed: the old group's files are dead weight.
-            match self.api.delete(&b.id).await {
+            match self.api.delete(id).await {
                 Ok(()) | Err(DriveError::NotFound) => {}
                 Err(e) => return Err(e),
             }
@@ -760,6 +818,17 @@ impl<A: DriveApi> GDriveTransport<A> {
         })
     }
 
+    /// Files of blob `id` in this group.
+    async fn blob_files(&mut self, id: &str) -> DResult<Vec<FileMeta>> {
+        Ok(self
+            .api
+            .list("blob", id)
+            .await?
+            .into_iter()
+            .filter(|m| is_blob(m) && m.props.get("g") == Some(&self.group))
+            .collect())
+    }
+
     fn files_since_base(&self) -> usize {
         let from = self.own.iter().rposition(|b| b.base).unwrap_or(0);
         self.own.len() - from
@@ -858,6 +927,57 @@ impl<A: DriveApi> Transport for GDriveTransport<A> {
         Ok(())
     }
 
+    fn blobs(&self) -> bool {
+        true
+    }
+
+    async fn put_blob(&mut self, id: &str, sealed: Vec<u8>) -> Result<bool, String> {
+        if !self
+            .blob_files(id)
+            .await
+            .map_err(DriveError::message)?
+            .is_empty()
+        {
+            return Ok(false);
+        }
+        let props = [
+            ("t", "blob".to_string()),
+            ("g", self.group.clone()),
+            ("d", self.device.clone()),
+            ("blob", id.to_string()),
+        ];
+        self.api
+            .create(&blob_name(&self.group, id), &props, sealed)
+            .await
+            .map_err(DriveError::message)?;
+        Ok(true)
+    }
+
+    async fn get_blob(&mut self, id: &str) -> Result<Option<Vec<u8>>, String> {
+        for f in self.blob_files(id).await.map_err(DriveError::message)? {
+            match self.api.download(&f.id).await {
+                Ok(bytes) => return Ok(Some(bytes)),
+                Err(DriveError::NotFound) => {}
+                Err(e) => return Err(e.message()),
+            }
+        }
+        Ok(None)
+    }
+
+    async fn delete_blob(&mut self, id: &str) -> Result<(), String> {
+        let files = self.blob_files(id).await.map_err(DriveError::message)?;
+        for f in files
+            .iter()
+            .filter(|f| f.props.get("d") == Some(&self.device))
+        {
+            match self.api.delete(&f.id).await {
+                Ok(()) | Err(DriveError::NotFound) => {}
+                Err(e) => return Err(e.message()),
+            }
+        }
+        Ok(())
+    }
+
     async fn recv(&mut self) -> Result<Incoming, String> {
         if self.queue.is_empty() && !self.compact_requested {
             sleep_until(self.next_poll).await;
@@ -915,6 +1035,15 @@ pub mod fake {
 
         pub fn vanish_on_download(&self, id: &str) {
             self.st().vanish_on_download.push(id.to_string());
+        }
+
+        /// Flips one byte of a file's body (a corrupted or tampered upload).
+        pub fn tamper(&self, id: &str) {
+            if let Some((_, body)) = self.st().files.get_mut(id) {
+                if let Some(b) = body.last_mut() {
+                    *b ^= 0x40;
+                }
+            }
         }
     }
 
@@ -1210,14 +1339,22 @@ mod tests {
                 return Ok(Response {
                     status: 200,
                     body: format!(r#"{{"access_token":"at{n}","expires_in":3599}}"#).into_bytes(),
+                    location: None,
                 });
             }
             let (status, body) = crate::state::lock(&self.replies)
                 .pop_front()
                 .expect("unexpected request");
+            // "SESSION": a resumable upload session (Location header, empty body).
+            let session = body == "SESSION";
             Ok(Response {
                 status,
-                body: body.as_bytes().to_vec(),
+                body: if session {
+                    Vec::new()
+                } else {
+                    body.as_bytes().to_vec()
+                },
+                location: session.then(|| format!("{UPLOAD}?uploadType=resumable&upload_id=s1")),
             })
         }
     }
@@ -1305,6 +1442,7 @@ mod tests {
                 Ok(Response {
                     status: 400,
                     body: br#"{"error":"invalid_grant"}"#.to_vec(),
+                    location: None,
                 })
             }
         }
@@ -1357,5 +1495,65 @@ mod tests {
         let log = crate::state::lock(&http.log).clone();
         assert!(log[1].0.starts_with(UPLOAD) && log[1].0.contains("uploadType=multipart"));
         assert!(log[2].0.contains("spaces=appDataFolder") && log[2].0.contains("pageToken=8"));
+    }
+
+    #[test]
+    fn large_bodies_use_a_resumable_upload() {
+        let http = Scripted::new(&[(200, "SESSION"), (200, r#"{"id":"big1"}"#)]);
+        let g = google(&http, Arc::default());
+        let id = tauri::async_runtime::block_on(g.create(
+            "v1.g.blob.b",
+            &[("t", "blob".into())],
+            vec![7u8; MULTIPART_MAX + 1],
+        ))
+        .unwrap();
+        assert_eq!(id, "big1");
+        let log = crate::state::lock(&http.log).clone();
+        assert!(log[1].0.contains("uploadType=resumable"), "{log:?}");
+        assert_eq!(
+            log[2].0,
+            format!("{UPLOAD}?uploadType=resumable&upload_id=s1")
+        );
+
+        // A session URL anywhere else is refused.
+        let http = Scripted::new(&[(200, "{}")]);
+        let g = google(&http, Arc::default());
+        let e = tauri::async_runtime::block_on(g.create("n", &[], vec![0u8; MULTIPART_MAX + 1]))
+            .unwrap_err();
+        assert!(matches!(e, DriveError::Other(_)), "{e:?}");
+    }
+
+    #[test]
+    fn blobs_are_created_once_and_found_by_id() {
+        let drive = FakeDrive::default();
+        let (mut a, _) = transport(&drive, "aaaa");
+        let (mut b, _) = transport(&drive, "bbbb");
+        tauri::async_runtime::block_on(async {
+            assert!(a.put_blob("b1", b"sealed".to_vec()).await.unwrap());
+            // Same image on another device: already there, not owned.
+            assert!(!b.put_blob("b1", b"other".to_vec()).await.unwrap());
+            assert_eq!(
+                b.get_blob("b1").await.unwrap().as_deref(),
+                Some(&b"sealed"[..])
+            );
+            assert_eq!(b.get_blob("nope").await.unwrap(), None);
+            // Only the uploader deletes it.
+            b.delete_blob("b1").await.unwrap();
+            assert!(a.get_blob("b1").await.unwrap().is_some());
+            a.delete_blob("b1").await.unwrap();
+            assert_eq!(b.get_blob("b1").await.unwrap(), None);
+        });
+        // Batch readers skip blob files.
+        tauri::async_runtime::block_on(a.put_blob("b2", b"x".to_vec())).unwrap();
+        let files = drive.files();
+        assert_eq!(files[0].0.name, "v1.group1.blob.b2");
+        assert!(Batch::from_meta(&files[0].0).is_none());
+        let (mut c, c_seen) = transport(&drive, "cccc");
+        assert!(pull(&mut c, &c_seen).is_empty());
+        // A passphrase change removes the uploader's old blobs too.
+        let seen: Seen = Arc::new(|_: &str| 0);
+        let mut a2 = GDriveTransport::new(drive.clone(), "group2", "aaaa", seen, None, opts());
+        tauri::async_runtime::block_on(a2.recv()).unwrap();
+        assert!(drive.files().is_empty());
     }
 }

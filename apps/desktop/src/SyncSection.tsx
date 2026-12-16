@@ -150,6 +150,22 @@ export function SyncSection({ settings, save }: Props) {
           </div>
         )}
 
+        {showDrive && (
+          <label className="field toggle">
+            <span>
+              画像も同期
+              <span className="field-hint">Drive の容量を使います（10 MB までの画像）</span>
+            </span>
+            <input
+              type="checkbox"
+              role="switch"
+              className="switch"
+              checked={settings.syncImages}
+              onChange={(e) => void save({ ...settings, syncImages: e.target.checked })}
+            />
+          </label>
+        )}
+
         <div className="field">
           <label htmlFor="sync-pass">
             パスフレーズ

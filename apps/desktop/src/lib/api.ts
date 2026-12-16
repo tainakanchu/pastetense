@@ -41,8 +41,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  * live as files in the app data dir, never in SQLite; same pixels = same item
  * (re-copy bumps lastUsedAt). `image.thumbUrl` is served by the
  * `pastetense-img:` scheme (thumbnails only). `paste_item` puts the full image
- * back on the clipboard. Images are local only: never synced. Secret hold is
- * text only.
+ * back on the clipboard. Images are local unless `syncImages` is on with Drive
+ * in the sync mode (then they arrive on other devices once their blob is
+ * downloaded, as ordinary image items). Secret hold is text only.
  *
  * ── Secret hold ("plugged holes", setting `secretHold`, default off) ─────────
  * A concealed copy made on THIS device may be held in Rust memory only
@@ -117,7 +118,7 @@ export interface Settings {
   secretHold: boolean;
   /** How long, in seconds (default 120). */
   secretHoldSecs: number;
-  /** Record image copies too (default true). Local only. */
+  /** Record image copies too (default true). Local unless `syncImages`. */
   recordImages: boolean;
   /** The "allow pastetense" banner was closed (re-shown from Settings). */
   axHintDismissed: boolean;
@@ -132,6 +133,11 @@ export interface Settings {
    * (exe name, ".exe" optional). Default empty.
    */
   excludedApps: SourceApp[];
+  /**
+   * Sync images too (default false). Only with Drive in `syncMode`: the PNG
+   * goes up as an encrypted blob (≤ 10 MB; larger images stay local).
+   */
+  syncImages: boolean;
 }
 
 /** Google Drive (app-private folder) is the default; the relay adds instant sync. */

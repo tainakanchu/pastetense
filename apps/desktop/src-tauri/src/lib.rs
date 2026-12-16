@@ -77,7 +77,7 @@ pub fn run() {
             }
             let emitter = app.handle().clone();
             let on_remote_change: sync::OnChange = std::sync::Arc::new(move || {
-                // Remote ops can prune local image rows (never add them).
+                // Remote ops can delete or prune local image rows: drop their files.
                 if let Some(state) = emitter.try_state::<AppState>() {
                     if let Err(e) = state.images.sweep(&state.db()) {
                         eprintln!("pastetense: images: {e}");

@@ -26,7 +26,7 @@ macOS と Windows の軽量クリップボード履歴
 - **Holes, not secrets** — copies marked "don't record" (password managers), or made in apps you exclude, leave only *when* and *why*<br>「記録しない」印のコピーや除外したアプリでのコピーは中身を残さず「いつ・なぜ」だけを穴として表示
 - **Secret hold** (opt-in) — re-paste a password for a few minutes, memory only<br>秘密のコピーの一時保持（任意）。数分だけメモリ上に保持
 - **Encrypted at rest** — SQLCipher + OS keychain<br>履歴と画像は端末内でも暗号化（鍵は OS のキーチェーン）
-- **E2E-encrypted sync** via Google Drive and/or your own relay (experimental)<br>Google ドライブ / 自前リレーでエンドツーエンド暗号化の同期（実験的）
+- **E2E-encrypted sync** via Google Drive and/or your own relay, images optional via Drive (experimental)<br>Google ドライブ / 自前リレーでエンドツーエンド暗号化の同期。画像も Drive で同期可（実験的）
 - **Restore clipboard** after paste (opt-in)<br>貼り付け後にクリップボードを元に戻す（任意）
 
 ## Install / インストール

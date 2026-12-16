@@ -6,7 +6,8 @@
 //! `THUMB_MAX` px on the long side), where `key` is 32 hex chars of
 //! SHA-256(width, height, RGBA). Each file is `MAGIC` + 24-byte nonce +
 //! XChaCha20-Poly1305 ciphertext of the PNG, with the plaintext file name as
-//! associated data (see `ImageCipher`). Images are local only (never synced).
+//! associated data (see `ImageCipher`). Images are local unless image sync is
+//! turned on (see `sync::store`; pixels then travel as encrypted Drive blobs).
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -151,6 +152,16 @@ pub fn content_key(width: u32, height: u32, rgba: &[u8]) -> (String, i64) {
     let mut first = [0u8; 8];
     first.copy_from_slice(&digest[..8]);
     (key, i64::from_be_bytes(first))
+}
+
+/// `items.hash` of an image from its key (the digest's first 8 bytes, as in
+/// `content_key`), so a synced image dedupes against a local copy.
+pub fn hash_of_key(key: &str) -> Option<i64> {
+    if !is_key(key) {
+        return None;
+    }
+    let bytes = hex::decode(&key[..16]).ok()?;
+    Some(i64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 pub fn is_key(s: &str) -> bool {
@@ -673,5 +684,13 @@ pub mod tests {
             names,
             [format!("{key}.png.enc"), format!("{key}.thumb.png.enc")]
         );
+    }
+
+    #[test]
+    fn hash_of_key_matches_content_key() {
+        let img = sample(33, 21, 5);
+        let (key, hash) = content_key(img.width(), img.height(), img.as_raw());
+        assert_eq!(hash_of_key(&key), Some(hash));
+        assert_eq!(hash_of_key("nope"), None);
     }
 }

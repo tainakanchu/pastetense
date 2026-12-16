@@ -1,16 +1,27 @@
 //! Sync bookkeeping in the local SQLite file: per-item merge state, outbox of
 //! local ops, per-device dedupe cursors, and small key/value metadata.
 //!
-//! Only text items take part. Image items (`items.kind = 'image'`) are local
-//! only: no op is ever recorded for them and remote ops never match them.
+//! Text items take part whenever sync is on. Image items (`items.kind =
+//! 'image'`) only with image sync on and Drive in the mode (`emit_images`):
+//! their ops carry metadata, the PNG goes up as an encrypted blob (queued in
+//! `sync_blob_upload`) and a remote image only appears once its blob was
+//! downloaded (`sync_image_pending`). Images over `SYNC_MAX_IMAGE_BYTES` stay
+//! local. An image already in the merge state keeps syncing pins / deletes.
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use super::op::{item_id, Change, Clock, Hlc, ItemState, Op, OpKind};
+use super::op::{item_id, Change, Clock, Content, Hlc, ItemState, Op, OpKind};
 use crate::db;
 
 /// Larger texts stay local-only (keeps relay messages well below 1 MiB).
 pub const SYNC_MAX_TEXT_BYTES: usize = 128 * 1024;
+/// Larger images (PNG size) stay local-only.
+pub const SYNC_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+/// A blob that cannot be downloaded this many times is given up on
+/// (retries back off from 10 s to an hour: about half a day in all).
+const MAX_FETCH_TRIES: i64 = 20;
+const FETCH_RETRY_MS: i64 = 10_000;
+const FETCH_RETRY_MAX_MS: i64 = 60 * 60 * 1000;
 
 pub const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS sync_meta (
@@ -37,6 +48,25 @@ CREATE TABLE IF NOT EXISTS sync_outbox (
 CREATE TABLE IF NOT EXISTS sync_seen (
     device TEXT PRIMARY KEY,
     seq    INTEGER NOT NULL
+);
+-- Image sync: remote images whose blob is still to download,
+CREATE TABLE IF NOT EXISTS sync_image_pending (
+    uid   TEXT PRIMARY KEY,
+    w     INTEGER NOT NULL,
+    h     INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    tries INTEGER NOT NULL DEFAULT 0,
+    -- Not retried before this time (ms): the blob may simply not be uploaded yet.
+    next_at INTEGER NOT NULL DEFAULT 0
+);
+-- local images whose blob is still to upload,
+CREATE TABLE IF NOT EXISTS sync_blob_upload (
+    uid TEXT PRIMARY KEY
+);
+-- and the blobs this device uploaded (only the uploader deletes a blob).
+CREATE TABLE IF NOT EXISTS sync_blob_owned (
+    blob TEXT PRIMARY KEY,
+    uid  TEXT NOT NULL
 );
 "#;
 
@@ -98,6 +128,7 @@ pub fn set_group(conn: &Connection, group: &str) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
         "DELETE FROM sync_items; DELETE FROM sync_outbox; DELETE FROM sync_seen;
+         DELETE FROM sync_image_pending; DELETE FROM sync_blob_upload; DELETE FROM sync_blob_owned;
          DELETE FROM sync_meta WHERE key LIKE 'pushed.%' OR key LIKE 'ckpt.%' OR key = 'trimmed';",
     )?;
     set_meta(&tx, "group_id", group)?;
@@ -112,6 +143,15 @@ pub fn is_emitting(conn: &Connection) -> Result<bool> {
 
 pub fn set_emitting(conn: &Connection, on: bool) -> Result<()> {
     set_meta(conn, "emit", if on { "1" } else { "0" })
+}
+
+/// Whether local images are being recorded as ops too (image sync on, Drive in the mode).
+pub fn is_emitting_images(conn: &Connection) -> Result<bool> {
+    Ok(is_emitting(conn)? && meta(conn, "emit_images")?.as_deref() == Some("1"))
+}
+
+pub fn set_emitting_images(conn: &Connection, on: bool) -> Result<()> {
+    set_meta(conn, "emit_images", if on { "1" } else { "0" })
 }
 
 fn load_clock(conn: &Connection) -> Result<Clock> {
@@ -213,17 +253,82 @@ pub fn record_add(conn: &Connection, text: &str, used_at: i64) -> Result<bool> {
     record(conn, kind, db::hash_text(text))
 }
 
+/// An image of the local history, as an `AddImage` would describe it.
+struct LocalImage {
+    w: u32,
+    h: u32,
+    bytes: i64,
+    hash: i64,
+}
+
+fn local_image(conn: &Connection, key: &str) -> Result<Option<LocalImage>> {
+    conn.query_row(
+        "SELECT width, height, bytes, hash FROM items WHERE image_key = ?1 AND kind = 'image'",
+        [key],
+        |r| {
+            Ok(LocalImage {
+                w: r.get::<_, Option<u32>>(0)?.unwrap_or(0),
+                h: r.get::<_, Option<u32>>(1)?.unwrap_or(0),
+                bytes: r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                hash: r.get(3)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn image_syncable(bytes: i64) -> bool {
+    (1..=SYNC_MAX_IMAGE_BYTES as i64).contains(&bytes)
+}
+
+/// An image was captured or used again (paste). Returns true if an op was
+/// queued; its blob is queued for upload unless this device uploaded it already.
+pub fn record_add_image(conn: &Connection, key: &str, used_at: i64) -> Result<bool> {
+    if !is_emitting_images(conn)? {
+        return Ok(false);
+    }
+    let Some(img) = local_image(conn, key)?.filter(|i| image_syncable(i.bytes)) else {
+        return Ok(false);
+    };
+    let kind = OpKind::AddImage {
+        id: key.to_string(),
+        w: img.w,
+        h: img.h,
+        bytes: img.bytes,
+        used: used_at,
+    };
+    let queued = record(conn, kind, img.hash)?;
+    if queued {
+        conn.execute(
+            "INSERT OR IGNORE INTO sync_blob_upload (uid)
+             SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM sync_blob_owned WHERE uid = ?1)",
+            [key],
+        )?;
+    }
+    Ok(queued)
+}
+
+/// Sync id and hash of a history row, if its changes are synced: texts up to
+/// the size limit; images while image sync is on (or already known to the merge state).
 fn row_uid(conn: &Connection, row_id: i64) -> Result<Option<(String, i64)>> {
-    let row: Option<(String, i64)> = conn
+    type Row = (String, String, i64, Option<String>, Option<i64>);
+    let row: Option<Row> = conn
         .query_row(
-            "SELECT content, hash FROM items WHERE id = ?1 AND kind = 'text'",
+            "SELECT kind, content, hash, image_key, bytes FROM items WHERE id = ?1",
             [row_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()?;
-    Ok(row
-        .filter(|(text, _)| text.len() <= SYNC_MAX_TEXT_BYTES)
-        .map(|(text, hash)| (item_id(&text), hash)))
+    Ok(match row {
+        Some((kind, text, hash, _, _)) if kind == "text" => {
+            (text.len() <= SYNC_MAX_TEXT_BYTES).then(|| (item_id(&text), hash))
+        }
+        Some((_, _, hash, Some(key), bytes)) => {
+            let syncable = is_emitting_images(conn)? && image_syncable(bytes.unwrap_or(0));
+            (syncable || load_state(conn, &key)?.is_some()).then_some((key, hash))
+        }
+        _ => None,
+    })
 }
 
 pub fn record_pin(conn: &Connection, row_id: i64, pinned: bool) -> Result<bool> {
@@ -253,7 +358,7 @@ pub fn record_clear_unpinned(conn: &Connection) -> Result<usize> {
         return Ok(0);
     }
     let ids: Vec<i64> = conn
-        .prepare("SELECT id FROM items WHERE pinned = 0 AND kind = 'text'")?
+        .prepare("SELECT id FROM items WHERE pinned = 0")?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_>>()?;
     let mut n = 0;
@@ -302,6 +407,46 @@ pub fn reconcile(conn: &Connection) -> Result<usize> {
             n += usize::from(record_pin(conn, id, pinned)?);
         }
     }
+    if is_emitting_images(conn)? {
+        n += reconcile_images(conn)?;
+    }
+    Ok(n)
+}
+
+/// `reconcile` for images (image sync on): same conditions, matched by key.
+fn reconcile_images(conn: &Connection) -> Result<usize> {
+    let rows: Vec<(i64, String, bool, i64, bool, bool, bool)> = conn
+        .prepare(
+            "SELECT i.id, i.image_key, i.pinned, i.last_used_at, s.uid IS NOT NULL,
+                    COALESCE(s.live, 0) = 1 AND COALESCE(s.used_at, 0) >= i.last_used_at,
+                    COALESCE(s.pinned, 0) = i.pinned
+             FROM items i LEFT JOIN sync_items s ON s.uid = i.image_key
+             WHERE i.kind = 'image' AND i.image_key IS NOT NULL
+               AND i.bytes BETWEEN 1 AND ?1
+               AND (s.uid IS NULL OR s.live = 0 OR s.used_at < i.last_used_at
+                    OR s.pinned != i.pinned)",
+        )?
+        .query_map([SYNC_MAX_IMAGE_BYTES as i64], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?
+        .collect::<Result<_>>()?;
+    let mut n = 0;
+    for (id, key, pinned, used, known, add_ok, pin_ok) in rows {
+        if !known || !add_ok {
+            n += usize::from(record_add_image(conn, &key, used)?);
+        }
+        if !pin_ok {
+            n += usize::from(record_pin(conn, id, pinned)?);
+        }
+    }
     Ok(n)
 }
 
@@ -318,23 +463,88 @@ pub fn queue_snapshot(conn: &Connection) -> Result<usize> {
         let Some((state, _)) = load_state(&tx, &uid)? else {
             continue;
         };
-        let text: Option<String> = match (state.is_live(), hash) {
-            (true, Some(h)) => tx
-                .query_row(
-                    "SELECT content FROM items WHERE hash = ?1 AND kind = 'text'",
-                    [h],
-                    |r| r.get(0),
-                )
-                .optional()?,
+        let live = match (state.is_live(), hash) {
+            (true, Some(h)) => live_content(&tx, &uid, h)?,
             _ => None,
         };
-        for op in state.to_ops(&uid, text.as_deref()) {
+        let content = match &live {
+            Some(Live::Text(t)) => Some(Content::Text(t)),
+            Some(Live::Image { w, h, bytes }) => Some(Content::Image {
+                w: *w,
+                h: *h,
+                bytes: *bytes,
+            }),
+            None => None,
+        };
+        for op in state.to_ops(&uid, content) {
             push_outbox(&tx, &op)?;
             n += 1;
         }
     }
     tx.commit()?;
     Ok(n)
+}
+
+/// What a live item's `Add` / `AddImage` needs (owned).
+enum Live {
+    Text(String),
+    Image { w: u32, h: u32, bytes: i64 },
+}
+
+/// The content of a live item: its history row, or for an image whose blob is
+/// still being fetched, the metadata it arrived with (so it is not dropped
+/// from snapshots meanwhile).
+fn live_content(conn: &Connection, uid: &str, hash: i64) -> Result<Option<Live>> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<u32>,
+        Option<u32>,
+        Option<i64>,
+    );
+    let row: Option<Row> = conn
+        .query_row(
+            "SELECT kind, content, image_key, width, height, bytes FROM items WHERE hash = ?1",
+            [hash],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    match row {
+        Some((kind, text, ..)) if kind == "text" => return Ok(Some(Live::Text(text))),
+        Some((_, _, Some(key), w, h, bytes)) if key == uid => {
+            let bytes = bytes.unwrap_or(0);
+            if image_syncable(bytes) {
+                return Ok(Some(Live::Image {
+                    w: w.unwrap_or(0),
+                    h: h.unwrap_or(0),
+                    bytes,
+                }));
+            }
+        }
+        _ => {}
+    }
+    conn.query_row(
+        "SELECT w, h, bytes FROM sync_image_pending WHERE uid = ?1",
+        [uid],
+        |r| {
+            Ok(Live::Image {
+                w: r.get(0)?,
+                h: r.get(1)?,
+                bytes: r.get(2)?,
+            })
+        },
+    )
+    .optional()
 }
 
 /// `queue_snapshot`, returning the outbox seqs it used (`None` if nothing was queued).
@@ -358,17 +568,27 @@ pub fn apply_remote(conn: &Connection, op: &Op, max_items: u32) -> Result<bool> 
     save_clock(&tx, &clock)?;
 
     let (mut state, mut hash) = load_state(&tx, op.id())?.unwrap_or_default();
-    let text = match &op.kind {
+    let content = match &op.kind {
         OpKind::Add { text, .. } => {
             hash = Some(db::hash_text(text));
-            Some(text.as_str())
+            Some(Content::Text(text))
+        }
+        OpKind::AddImage {
+            id, w, h, bytes, ..
+        } => {
+            hash = crate::images::hash_of_key(id).or(hash);
+            Some(Content::Image {
+                w: *w,
+                h: *h,
+                bytes: *bytes,
+            })
         }
         _ => None,
     };
     let change = state.apply(op);
     save_state(&tx, op.id(), &state, hash)?;
     let changed = match hash {
-        Some(h) => materialize(&tx, &state, h, change, text, max_items)?,
+        Some(h) => materialize(&tx, op.id(), &state, h, change, content, max_items)?,
         None => false,
     };
     tx.commit()?;
@@ -377,20 +597,23 @@ pub fn apply_remote(conn: &Connection, op: &Op, max_items: u32) -> Result<bool> 
 
 fn materialize(
     conn: &Connection,
+    uid: &str,
     state: &ItemState,
     hash: i64,
     change: Change,
-    text: Option<&str>,
+    content: Option<Content<'_>>,
     max_items: u32,
 ) -> Result<bool> {
+    // `items.hash` is unique across texts and images.
     let row: Option<(i64, i64, bool)> = conn
         .query_row(
-            "SELECT id, last_used_at, pinned FROM items WHERE hash = ?1 AND kind = 'text'",
+            "SELECT id, last_used_at, pinned FROM items WHERE hash = ?1",
             [hash],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     if !state.is_live() {
+        conn.execute("DELETE FROM sync_image_pending WHERE uid = ?1", [uid])?;
         return match row {
             Some((id, ..)) => db::delete(conn, id).map(|_| true),
             None => Ok(false),
@@ -412,8 +635,20 @@ fn materialize(
         None => {
             // Only (re)insert on news: a resurrection or a newer use. A merely
             // repeated op for an item pruned locally stays pruned.
-            let Some(text) = text.filter(|_| change.resurrected || change.used_changed) else {
-                return Ok(false);
+            let news = change.resurrected || change.used_changed;
+            let text = match content {
+                Some(Content::Text(text)) if news => text,
+                Some(Content::Image { w, h, bytes }) if news => {
+                    // Shown once its blob is downloaded (`insert_fetched`).
+                    conn.execute(
+                        "INSERT INTO sync_image_pending (uid, w, h, bytes) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(uid) DO UPDATE SET w = excluded.w, h = excluded.h,
+                             bytes = excluded.bytes",
+                        params![uid, w, h, bytes],
+                    )?;
+                    return Ok(false);
+                }
+                _ => return Ok(false),
             };
             conn.execute(
                 "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
@@ -430,6 +665,148 @@ fn materialize(
             Ok(true)
         }
     }
+}
+
+// ---------------------------------------------------------------- image blobs
+
+/// A remote image waiting for its blob.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingImage {
+    pub uid: String,
+    pub w: u32,
+    pub h: u32,
+    pub bytes: i64,
+}
+
+/// Remote images to download now (still live, not backing off), newest first.
+pub fn pending_images(conn: &Connection, limit: usize, now: i64) -> Result<Vec<PendingImage>> {
+    conn.prepare(
+        "SELECT p.uid, p.w, p.h, p.bytes FROM sync_image_pending p
+         JOIN sync_items s ON s.uid = p.uid AND s.live = 1
+         WHERE p.next_at <= ?2
+         ORDER BY p.tries, s.used_at DESC LIMIT ?1",
+    )?
+    .query_map(params![limit as i64, now], |r| {
+        Ok(PendingImage {
+            uid: r.get(0)?,
+            w: r.get(1)?,
+            h: r.get(2)?,
+            bytes: r.get(3)?,
+        })
+    })?
+    .collect()
+}
+
+/// The blob was not there (yet): try again later, up to `MAX_FETCH_TRIES`.
+pub fn pending_failed(conn: &Connection, uid: &str, now: i64) -> Result<()> {
+    let tries: i64 = conn
+        .query_row(
+            "SELECT tries FROM sync_image_pending WHERE uid = ?1",
+            [uid],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    let wait = (FETCH_RETRY_MS << tries.clamp(0, 20)).min(FETCH_RETRY_MAX_MS);
+    conn.execute(
+        "UPDATE sync_image_pending SET tries = tries + 1, next_at = ?2 WHERE uid = ?1",
+        params![uid, now + wait],
+    )?;
+    conn.execute(
+        "DELETE FROM sync_image_pending WHERE uid = ?1 AND tries >= ?2",
+        params![uid, MAX_FETCH_TRIES],
+    )?;
+    Ok(())
+}
+
+/// Give up on a remote image (unreadable or tampered blob).
+pub fn drop_pending(conn: &Connection, uid: &str) -> Result<()> {
+    conn.execute("DELETE FROM sync_image_pending WHERE uid = ?1", [uid])?;
+    Ok(())
+}
+
+/// A downloaded image's files are written: add its history row (merge state
+/// decides pin and last use). Returns false if it is no longer wanted (deleted
+/// meanwhile) or already in the history; the caller then lets the files go.
+pub fn insert_fetched(
+    conn: &Connection,
+    uid: &str,
+    w: u32,
+    h: u32,
+    png_bytes: i64,
+    max_items: u32,
+) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let pending: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM sync_image_pending WHERE uid = ?1",
+        [uid],
+        |r| r.get(0),
+    )?;
+    tx.execute("DELETE FROM sync_image_pending WHERE uid = ?1", [uid])?;
+    let state = load_state(&tx, uid)?.map(|(s, _)| s).unwrap_or_default();
+    let Some(hash) = crate::images::hash_of_key(uid) else {
+        return Ok(false);
+    };
+    let exists: bool = tx.query_row(
+        "SELECT COUNT(*) > 0 FROM items WHERE hash = ?1",
+        [hash],
+        |r| r.get(0),
+    )?;
+    if !pending || !state.is_live() || exists {
+        tx.commit()?;
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count,
+                            kind, image_key, width, height, bytes)
+         VALUES ('', ?1, ?2, ?2, ?3, 0, 'image', ?4, ?5, ?6, ?7)",
+        params![hash, state.used_at, state.is_pinned(), uid, w, h, png_bytes],
+    )?;
+    db::prune(&tx, max_items)?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// Local images whose blob is still to upload.
+pub fn blob_uploads(conn: &Connection, limit: usize) -> Result<Vec<String>> {
+    conn.prepare("SELECT uid FROM sync_blob_upload LIMIT ?1")?
+        .query_map([limit as i64], |r| r.get(0))?
+        .collect()
+}
+
+/// The blob is on Drive. `owned`: this device created it (and may delete it later).
+pub fn blob_uploaded(conn: &Connection, uid: &str, blob: &str, owned: bool) -> Result<()> {
+    conn.execute("DELETE FROM sync_blob_upload WHERE uid = ?1", [uid])?;
+    if owned {
+        conn.execute(
+            "INSERT OR REPLACE INTO sync_blob_owned (blob, uid) VALUES (?1, ?2)",
+            params![blob, uid],
+        )?;
+    }
+    Ok(())
+}
+
+/// Nothing to upload any more (the image is gone, or too large).
+pub fn drop_upload(conn: &Connection, uid: &str) -> Result<()> {
+    conn.execute("DELETE FROM sync_blob_upload WHERE uid = ?1", [uid])?;
+    Ok(())
+}
+
+/// Blobs this device uploaded whose item is deleted everywhere (tombstoned):
+/// nothing refers to them any more. `(uid, blob)`.
+pub fn dead_owned_blobs(conn: &Connection) -> Result<Vec<(String, String)>> {
+    conn.prepare(
+        "SELECT o.uid, o.blob FROM sync_blob_owned o
+         LEFT JOIN sync_items s ON s.uid = o.uid
+         WHERE COALESCE(s.live, 0) = 0",
+    )?
+    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+    .collect()
+}
+
+pub fn forget_owned(conn: &Connection, blob: &str) -> Result<()> {
+    conn.execute("DELETE FROM sync_blob_owned WHERE blob = ?1", [blob])?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------- outbox & cursors
@@ -663,5 +1040,170 @@ mod tests {
         // Device seq never restarts (AUTOINCREMENT), so peers' dedupe stays valid.
         record_add(&c, "t", 2).unwrap();
         assert!(outbox_head(&c).unwrap() >= 2);
+    }
+
+    // ------------------------------------------------------------ images
+
+    const KEY: &str = "00112233445566778899aabbccddeeff";
+
+    fn image_conn() -> Connection {
+        let c = conn();
+        set_emitting_images(&c, true).unwrap();
+        c
+    }
+
+    fn save_img(c: &Connection, key: &str, bytes: i64, now: i64) -> i64 {
+        row(db::save_image(
+            c,
+            &db::NewImage {
+                key,
+                hash: crate::images::hash_of_key(key).unwrap(),
+                width: 64,
+                height: 32,
+                bytes,
+            },
+            now,
+        )
+        .unwrap())
+    }
+
+    fn uploads(c: &Connection) -> Vec<String> {
+        blob_uploads(c, 100).unwrap()
+    }
+
+    #[test]
+    fn images_are_recorded_only_with_image_sync_on() {
+        let c = conn();
+        let id = save_img(&c, KEY, 1_000, 1);
+        assert!(!record_add_image(&c, KEY, 1).unwrap(), "image sync off");
+        assert_eq!(reconcile(&c).unwrap(), 0);
+        assert!(!record_pin(&c, id, true).unwrap());
+        assert_eq!(outbox_len(&c).unwrap(), 0);
+
+        set_emitting_images(&c, true).unwrap();
+        assert_eq!(reconcile(&c).unwrap(), 1, "existing image catches up");
+        let ops = drain(&c);
+        assert!(
+            matches!(&ops[0].kind, OpKind::AddImage { id, w: 64, h: 32, bytes: 1_000, .. } if id == KEY),
+            "{ops:?}"
+        );
+        assert_eq!(uploads(&c), [KEY]);
+
+        // Once in the merge state, pins / deletes keep syncing even with image sync off.
+        set_emitting_images(&c, false).unwrap();
+        assert!(record_pin(&c, id, true).unwrap());
+        assert!(record_delete(&c, id).unwrap());
+    }
+
+    #[test]
+    fn oversized_images_stay_local() {
+        let c = image_conn();
+        let big = "ffeeddccbbaa99887766554433221100";
+        let id = save_img(&c, big, SYNC_MAX_IMAGE_BYTES as i64 + 1, 1);
+        assert!(!record_add_image(&c, big, 1).unwrap());
+        assert!(!record_pin(&c, id, true).unwrap());
+        assert_eq!(reconcile(&c).unwrap(), 0);
+        assert_eq!(outbox_len(&c).unwrap(), 0);
+        assert!(uploads(&c).is_empty());
+        // Exactly at the limit is fine.
+        save_img(&c, KEY, SYNC_MAX_IMAGE_BYTES as i64, 2);
+        assert!(record_add_image(&c, KEY, 2).unwrap());
+    }
+
+    #[test]
+    fn remote_image_waits_for_its_blob() {
+        let a = image_conn();
+        let a_id = save_img(&a, KEY, 1_000, 10);
+        record_add_image(&a, KEY, 10).unwrap();
+        toggle_pin(&a, a_id).unwrap();
+        record_pin(&a, a_id, true).unwrap();
+
+        let b = image_conn();
+        for op in drain(&a) {
+            assert!(!apply_remote(&b, &op, 100).unwrap(), "nothing visible yet");
+        }
+        assert!(list(&b, "", 10).unwrap().is_empty());
+        let p = pending_images(&b, 10, 0).unwrap();
+        assert_eq!(
+            p,
+            [PendingImage {
+                uid: KEY.into(),
+                w: 64,
+                h: 32,
+                bytes: 1_000
+            }]
+        );
+        // Not there yet: backs off.
+        pending_failed(&b, KEY, 1_000).unwrap();
+        assert!(pending_images(&b, 10, 1_000).unwrap().is_empty());
+        assert_eq!(pending_images(&b, 10, 11_000).unwrap().len(), 1);
+        // A snapshot from B still carries the image it has not downloaded yet.
+        assert_eq!(queue_snapshot(&b).unwrap(), 2);
+        assert!(drain(&b)
+            .iter()
+            .any(|op| matches!(op.kind, OpKind::AddImage { .. })));
+
+        // Downloaded: the row appears with the merged pin and use time.
+        assert!(insert_fetched(&b, KEY, 64, 32, 999, 100).unwrap());
+        let items = list(&b, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].pinned);
+        assert_eq!(items[0].last_used_at, 10);
+        assert_eq!(items[0].image.as_ref().unwrap().bytes, 999);
+        assert!(pending_images(&b, 10, i64::MAX).unwrap().is_empty());
+        assert!(
+            !insert_fetched(&b, KEY, 64, 32, 999, 100).unwrap(),
+            "not twice"
+        );
+
+        // A delete removes the row; and a pending one is forgotten.
+        trim_outbox(&a, outbox_head(&a).unwrap()).unwrap();
+        record_delete(&a, a_id).unwrap();
+        for op in drain(&a) {
+            assert!(apply_remote(&b, &op, 100).unwrap());
+        }
+        assert!(list(&b, "", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleted_before_download_is_never_shown() {
+        let a = image_conn();
+        let a_id = save_img(&a, KEY, 1_000, 10);
+        record_add_image(&a, KEY, 10).unwrap();
+        record_delete(&a, a_id).unwrap();
+        let b = image_conn();
+        let ops = drain(&a);
+        apply_remote(&b, &ops[0], 100).unwrap();
+        assert_eq!(pending_images(&b, 10, 0).unwrap().len(), 1);
+        apply_remote(&b, &ops[1], 100).unwrap();
+        assert!(pending_images(&b, 10, 0).unwrap().is_empty());
+        assert!(!insert_fetched(&b, KEY, 64, 32, 1_000, 100).unwrap());
+        assert!(list(&b, "", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_dead_owned_blobs_are_collected() {
+        let c = image_conn();
+        let id = save_img(&c, KEY, 1_000, 1);
+        record_add_image(&c, KEY, 1).unwrap();
+        blob_uploaded(&c, KEY, "blob-a", true).unwrap();
+        assert!(uploads(&c).is_empty());
+        // Re-using an image whose blob this device owns does not upload again.
+        record_add_image(&c, KEY, 2).unwrap();
+        assert!(uploads(&c).is_empty());
+        assert!(dead_owned_blobs(&c).unwrap().is_empty(), "still live");
+        record_delete(&c, id).unwrap();
+        assert_eq!(
+            dead_owned_blobs(&c).unwrap(),
+            [(KEY.to_string(), "blob-a".to_string())]
+        );
+        forget_owned(&c, "blob-a").unwrap();
+        assert!(dead_owned_blobs(&c).unwrap().is_empty());
+        // Blobs uploaded by someone else are never ours to delete.
+        blob_uploaded(&c, "k2", "blob-b", false).unwrap();
+        assert!(dead_owned_blobs(&c).unwrap().is_empty());
+        // A new group starts clean.
+        set_group(&c, "g-new").unwrap();
+        assert!(pending_images(&c, 10, i64::MAX).unwrap().is_empty());
     }
 }

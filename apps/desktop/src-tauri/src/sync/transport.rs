@@ -49,4 +49,33 @@ pub trait Transport: Send + 'static {
 
     /// Wait for the next incoming batch. Must be cancel-safe (used in `select!`).
     fn recv(&mut self) -> impl Future<Output = Result<Incoming, String>> + Send;
+
+    /// Whether this transport stores image blobs (Drive only; the relay's
+    /// messages are capped at 1 MiB).
+    fn blobs(&self) -> bool {
+        false
+    }
+
+    /// Store a sealed blob under `id` unless one is there already. Returns
+    /// true if this call created it (the caller then owns it).
+    fn put_blob(
+        &mut self,
+        _id: &str,
+        _sealed: Vec<u8>,
+    ) -> impl Future<Output = Result<bool, String>> + Send {
+        async { Err("blobs unsupported".to_string()) }
+    }
+
+    /// The sealed blob `id`, or `None` if it does not exist (yet / any more).
+    fn get_blob(
+        &mut self,
+        _id: &str,
+    ) -> impl Future<Output = Result<Option<Vec<u8>>, String>> + Send {
+        async { Ok(None) }
+    }
+
+    /// Delete blob `id` if this device created it.
+    fn delete_blob(&mut self, _id: &str) -> impl Future<Output = Result<(), String>> + Send {
+        async { Ok(()) }
+    }
 }

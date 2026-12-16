@@ -404,7 +404,7 @@ fn image_job(
 /// Bump an image already in history, or encode it, write its files and insert
 /// it. Encoding happens without the database lock; the files are written under
 /// it so a concurrent `sweep` cannot remove them before the row exists.
-/// Images are local only: no sync op.
+/// With image sync on, an `AddImage` op is queued (and its blob for upload).
 pub(crate) fn store_image(
     db: &Mutex<Connection>,
     store: &ImageStore,
@@ -419,7 +419,8 @@ pub(crate) fn store_image(
         .is_some()
     {
         lock(gate).reset();
-        return Ok(Outcome::Saved { queued: false });
+        let queued = record_image(&lock(db), &decoded.key, now);
+        return Ok(Outcome::Saved { queued });
     }
     let (key, hash) = (decoded.key.clone(), decoded.hash);
     let enc = images::encode(decoded).map_err(|e| e.to_string())?;
@@ -440,8 +441,17 @@ pub(crate) fn store_image(
     if matches!(saved, Saved::Inserted(_)) {
         db::prune(&conn, max_items).map_err(err)?;
     }
+    let queued = record_image(&conn, &key, now);
     lock(gate).reset();
-    Ok(Outcome::Saved { queued: false })
+    Ok(Outcome::Saved { queued })
+}
+
+/// Sync bookkeeping must never block capturing.
+fn record_image(conn: &Connection, key: &str, now: i64) -> bool {
+    sync::store::record_add_image(conn, key, now).unwrap_or_else(|e| {
+        eprintln!("pastetense: sync: {e}");
+        false
+    })
 }
 
 /// What the watcher saw on a clipboard change.
@@ -1079,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn images_are_never_synced_or_searchable() {
+    fn images_are_not_synced_by_default_nor_searchable() {
         let e = env();
         e.copy(&sample(20, 20, 1), 100, 1);
         let c = e.db.lock().unwrap();

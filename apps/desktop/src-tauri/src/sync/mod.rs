@@ -24,6 +24,7 @@ use tauri::async_runtime::JoinHandle;
 use tokio::sync::watch;
 
 use crate::db;
+use crate::images::{self, ImageStore};
 use crate::state::lock;
 use crypto::Keys;
 use gdrive::{DriveApi, DriveAuth, GDriveTransport, GoogleDrive};
@@ -36,6 +37,8 @@ pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 
 /// Approximate op JSON per push (sealed + base64 stays well under 1 MiB).
 const PUSH_BATCH_BYTES: usize = 512 * 1024;
+/// Image blobs moved per loop turn (each up to `store::SYNC_MAX_IMAGE_BYTES`).
+const BLOBS_PER_TURN: usize = 4;
 
 /// Keychain account of the Google refresh token.
 const DRIVE_ACCOUNT: &str = "google-drive-refresh-token";
@@ -87,6 +90,8 @@ impl SyncMode {
 pub struct SyncConfig {
     pub mode: SyncMode,
     pub relay_url: String,
+    /// Image sync (opt-in). Only takes effect with Drive in the mode.
+    pub images: bool,
 }
 
 impl SyncConfig {
@@ -94,7 +99,14 @@ impl SyncConfig {
         Self {
             mode: s.sync_mode,
             relay_url: s.sync_relay_url.clone(),
+            images: s.sync_images,
         }
+    }
+
+    /// Image ops and blobs only when Drive carries the blobs (the relay's
+    /// messages are capped at 1 MiB); a relay-only device ignores images.
+    fn images_on(&self) -> bool {
+        self.images && self.mode.gdrive()
     }
 }
 
@@ -133,6 +145,10 @@ struct Ctx {
     on_change: OnChange,
     /// Transports running in this configuration (outbox is trimmed to the slowest).
     active: Vec<&'static str>,
+    /// Where downloaded images are stored (`None`: images are not synced here).
+    images: Option<Arc<ImageStore>>,
+    /// Image sync is on (see `SyncConfig::images_on`).
+    images_on: bool,
 }
 
 pub struct SyncHandle {
@@ -144,6 +160,7 @@ pub struct SyncHandle {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     drive_opts: gdrive::Options,
     login_cancel: Mutex<Option<oneshot::Sender<()>>>,
+    images: Option<Arc<ImageStore>>,
     #[cfg(test)]
     fake_drive: Option<gdrive::fake::FakeDrive>,
 }
@@ -196,9 +213,16 @@ impl SyncHandle {
             tasks: Mutex::new(Vec::new()),
             drive_opts: gdrive::Options::default(),
             login_cancel: Mutex::new(None),
+            images: None,
             #[cfg(test)]
             fake_drive: None,
         }
+    }
+
+    /// The image store downloaded images are written to (image sync).
+    pub fn with_images(mut self, store: Arc<ImageStore>) -> Self {
+        self.images = Some(store);
+        self
     }
 
     /// A new sign-in; cancels one still waiting. Resolves when cancelled.
@@ -332,6 +356,7 @@ impl SyncHandle {
                 _ => None,
             };
         }
+        store::set_emitting_images(&lock(&self.db), cfg.images_on()).map_err(err)?;
         if cfg.mode == SyncMode::Off {
             store::set_emitting(&lock(&self.db), false).map_err(err)?;
             return Ok(());
@@ -411,6 +436,8 @@ impl SyncHandle {
             status: self.status.clone(),
             on_change: self.on_change.clone(),
             active,
+            images: self.images.clone(),
+            images_on: cfg.images_on(),
         });
         if let Some(api) = drive_api {
             let ckpt = store::checkpoint(&lock(&self.db), gdrive::NAME).map_err(err)?;
@@ -574,6 +601,12 @@ impl Ctx {
             if let Some(c) = &inc.checkpoint {
                 store::set_checkpoint(&conn, name, c).map_err(err)?;
             }
+            if changed {
+                // Remote deletes may have removed image rows: drop their files.
+                if let Some(images) = &self.images {
+                    images.sweep(&conn).map_err(err)?;
+                }
+            }
             if inc.resync_requested {
                 snapshot = store::queue_snapshot_range(&conn).map_err(err)?;
             }
@@ -598,6 +631,138 @@ impl Ctx {
     }
 }
 
+impl Ctx {
+    /// Upload the blobs of local images queued for sync (before their ops are
+    /// pushed, so peers can fetch them as soon as they see the op).
+    async fn upload_blobs<T: Transport>(&self, t: &mut T) -> Result<(), String> {
+        let err = |e: rusqlite::Error| e.to_string();
+        let Some(images) = self.images.as_ref().filter(|_| self.images_on) else {
+            return Ok(());
+        };
+        let uids = store::blob_uploads(&lock(&self.db), BLOBS_PER_TURN).map_err(err)?;
+        for uid in uids {
+            let png = match images.read_png(&uid) {
+                Ok(png) if png.len() <= store::SYNC_MAX_IMAGE_BYTES => png,
+                // Gone locally (deleted, pruned) or too large: nothing to share.
+                _ => {
+                    store::drop_upload(&lock(&self.db), &uid).map_err(err)?;
+                    continue;
+                }
+            };
+            let blob = self.keys.blob_id(&uid);
+            let sealed = self.keys.seal_blob(&blob, &png)?;
+            drop(png);
+            let created = t.put_blob(&blob, sealed).await?;
+            store::blob_uploaded(&lock(&self.db), &uid, &blob, created).map_err(err)?;
+        }
+        Ok(())
+    }
+
+    /// Delete blobs this device uploaded whose image is deleted everywhere
+    /// (tombstoned). Best effort: retried on the next turn.
+    async fn collect_blobs<T: Transport>(&self, t: &mut T) -> Result<(), String> {
+        let dead = store::dead_owned_blobs(&lock(&self.db)).map_err(|e| e.to_string())?;
+        for (_, blob) in dead {
+            t.delete_blob(&blob).await?;
+            store::forget_owned(&lock(&self.db), &blob).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Download, check and store remote images whose ops arrived.
+    async fn fetch_images<T: Transport>(&self, t: &mut T) -> Result<(), String> {
+        let err = |e: rusqlite::Error| e.to_string();
+        let Some(images) = self.images.as_ref().filter(|_| self.images_on) else {
+            return Ok(());
+        };
+        let now = store::now_ms();
+        let pending = store::pending_images(&lock(&self.db), BLOBS_PER_TURN, now).map_err(err)?;
+        let (mut added, mut bad) = (false, 0usize);
+        for p in pending {
+            let blob = self.keys.blob_id(&p.uid);
+            let Some(sealed) = t.get_blob(&blob).await? else {
+                // Not uploaded yet (or deleted meanwhile): back off and retry.
+                store::pending_failed(&lock(&self.db), &p.uid, now).map_err(err)?;
+                continue;
+            };
+            let keys = self.keys.clone();
+            let uid = p.uid.clone();
+            // Decrypting, decoding and thumbnailing are CPU work: off the async workers.
+            let prepared = tauri::async_runtime::spawn_blocking(move || {
+                open_image_blob(&keys, &blob, &uid, &sealed)
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            let conn = lock(&self.db);
+            let enc = match prepared {
+                Ok(enc) => enc,
+                Err(_) => {
+                    bad += 1;
+                    store::drop_pending(&conn, &p.uid).map_err(err)?;
+                    continue;
+                }
+            };
+            // Files first (sealed with the local at-rest key), then the row.
+            images.write(&p.uid, &enc).map_err(|e| e.to_string())?;
+            let max_items = db::load_settings(&conn).map_err(err)?.max_items;
+            let inserted =
+                store::insert_fetched(&conn, &p.uid, p.w, p.h, enc.png.len() as i64, max_items)
+                    .map_err(err)?;
+            if !inserted {
+                db::trash_image_key(&conn, &p.uid).map_err(err)?;
+            }
+            images.sweep(&conn).map_err(err)?;
+            added |= inserted;
+        }
+        if added {
+            (self.on_change)();
+        }
+        if bad > 0 {
+            return Err(format!("画像 {bad} 件を復号できませんでした"));
+        }
+        Ok(())
+    }
+
+    /// Image work of a blob-capable transport (Drive), around its pushes.
+    async fn blob_turn<T: Transport>(&self, t: &mut T, before_push: bool) {
+        if !t.blobs() || self.images.is_none() {
+            return;
+        }
+        let res = if before_push {
+            self.upload_blobs(t).await
+        } else {
+            match self.collect_blobs(t).await {
+                Ok(()) => self.fetch_images(t).await,
+                Err(e) => Err(e),
+            }
+        };
+        if let Err(e) = res {
+            self.update(t.name(), |s| s.error = Some(e));
+        }
+    }
+}
+
+/// Decrypts a blob and checks it is the image its op named (content key),
+/// then encodes the files to store (thumbnail included).
+fn open_image_blob(
+    keys: &Keys,
+    blob: &str,
+    uid: &str,
+    sealed: &[u8],
+) -> Result<images::Encoded, String> {
+    if sealed.len() > store::SYNC_MAX_IMAGE_BYTES + 1024 {
+        return Err("blob too large".into());
+    }
+    let png = keys.open_blob(blob, sealed)?;
+    match images::decode_png(&png) {
+        images::Prepared::Image(mut d) if d.key == uid => {
+            d.source_png = Some(png);
+            images::encode(d).map_err(|e| e.to_string())
+        }
+        _ => Err("blob is not the expected image".into()),
+    }
+}
+
 /// One transport's loop: push pending ops, then wait for local changes or
 /// incoming envelopes. Idle cost: a sleeping task (Drive: one changes request
 /// every 8 s, every 60 s when idle; relay: one ping frame every 45 s).
@@ -605,12 +770,14 @@ async fn drive<T: Transport>(ctx: Arc<Ctx>, mut t: T) {
     let name = t.name();
     let mut outbox = ctx.outbox.subscribe();
     loop {
+        ctx.blob_turn(&mut t, true).await;
         if let Err(e) = ctx.push_pending(&mut t).await {
             // "Not connected" is expected while reconnecting; keep the real cause visible.
             if e != relay::NOT_CONNECTED {
                 ctx.update(name, |s| s.error = Some(e));
             }
         }
+        ctx.blob_turn(&mut t, false).await;
         tokio::select! {
             changed = outbox.changed() => {
                 if changed.is_err() {
@@ -652,6 +819,8 @@ mod tests {
         db: Db,
         sync: SyncHandle,
         changes: Arc<AtomicUsize>,
+        /// Image store (image sync tests) and its temp dir.
+        images: Option<(Arc<ImageStore>, tempfile::TempDir)>,
     }
 
     fn fast() -> gdrive::Options {
@@ -676,16 +845,39 @@ mod tests {
             drive: &FakeDrive,
             opts: gdrive::Options,
         ) -> Self {
+            Self::build(master, cfg, drive, opts, false)
+        }
+
+        /// A device with an image store in a temp dir (image sync).
+        fn with_images(master: &crypto::Master, cfg: &SyncConfig, drive: &FakeDrive) -> Self {
+            Self::build(master, cfg, drive, fast(), true)
+        }
+
+        fn build(
+            master: &crypto::Master,
+            cfg: &SyncConfig,
+            drive: &FakeDrive,
+            opts: gdrive::Options,
+            with_images: bool,
+        ) -> Self {
             let db: Db = Arc::new(Mutex::new(open_in_memory().unwrap()));
             let changes = Arc::new(AtomicUsize::new(0));
             let c = changes.clone();
-            let sync = SyncHandle::new(
+            let mut sync = SyncHandle::new(
                 db.clone(),
                 Arc::new(move || {
                     c.fetch_add(1, Ordering::SeqCst);
                 }),
             )
             .with_fake_drive(drive.clone(), opts);
+            let images = with_images.then(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let store = Arc::new(crate::images::tests::store_in(dir.path()));
+                (store, dir)
+            });
+            if let Some((store, _)) = &images {
+                sync = sync.with_images(store.clone());
+            }
             // Bypass the OS keychain in tests: store as the Linux fallback does.
             {
                 let conn = lock(&db);
@@ -695,7 +887,58 @@ mod tests {
                 store::set_meta(&conn, "fingerprint", &keys.fingerprint()).unwrap();
             }
             sync.restart(cfg);
-            Self { db, sync, changes }
+            Self {
+                db,
+                sync,
+                changes,
+                images,
+            }
+        }
+
+        fn store(&self) -> &ImageStore {
+            &self.images.as_ref().expect("device without images").0
+        }
+
+        /// Copies an image as the watcher does (files, row, sync op). Returns its key.
+        fn copy_image(&self, img: &image::RgbaImage) -> String {
+            let png = crate::images::tests::png_of(img);
+            let images::Prepared::Image(d) = images::prepare(images::ClipImage::Png(png)) else {
+                panic!("not an image");
+            };
+            let key = d.key.clone();
+            let gate = Mutex::new(crate::watcher::HoleGate::default());
+            crate::watcher::store_image(&self.db, self.store(), &gate, d, 100, store::now_ms())
+                .unwrap();
+            self.sync.poke();
+            key
+        }
+
+        /// (image key, pinned) of the image rows, newest first.
+        fn image_view(&self) -> Vec<(String, bool)> {
+            list(&lock(&self.db), "", 100)
+                .unwrap()
+                .into_iter()
+                .filter_map(|i| {
+                    let key = i
+                        .image?
+                        .thumb_url
+                        .rsplit('/')
+                        .next()?
+                        .strip_suffix(".thumb.png")?
+                        .to_string();
+                    Some((key, i.pinned))
+                })
+                .collect()
+        }
+
+        fn image_files(&self) -> Vec<String> {
+            let mut v: Vec<String> =
+                std::fs::read_dir(self.images.as_ref().unwrap().1.path().join("images"))
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect();
+            v.sort();
+            v
         }
 
         fn copy(&self, text: &str) {
@@ -770,6 +1013,7 @@ mod tests {
         SyncConfig {
             mode: SyncMode::Gdrive,
             relay_url: String::new(),
+            images: false,
         }
     }
 
@@ -937,6 +1181,7 @@ mod tests {
         let cfg = SyncConfig {
             mode: SyncMode::Relay,
             relay_url: url,
+            images: false,
         };
         // Random room per run.
         let mut master = [0u8; 32];
@@ -980,6 +1225,7 @@ mod tests {
         let cfg = SyncConfig {
             mode: SyncMode::GdriveRelay,
             relay_url: url,
+            images: false,
         };
         let mut master = [0u8; 32];
         getrandom::fill(&mut master).unwrap();
@@ -1005,6 +1251,7 @@ mod tests {
         let cfg = SyncConfig {
             mode: SyncMode::Relay,
             relay_url: url,
+            images: false,
         };
         let mut master = [0u8; 32];
         getrandom::fill(&mut master).unwrap();
@@ -1035,5 +1282,180 @@ mod tests {
         eprintln!("reconnected after {:?}", start.elapsed());
         wait_until("op queued while down arrives", || b.view().len() == 2);
         eprintln!("converged: {:?}", b.view());
+    }
+
+    // ------------------------------------------------------------ image sync
+
+    fn images_cfg(on: bool) -> SyncConfig {
+        SyncConfig {
+            images: on,
+            ..drive_cfg()
+        }
+    }
+
+    fn blob_files(drive: &FakeDrive) -> Vec<(gdrive::FileMeta, Vec<u8>)> {
+        drive
+            .files()
+            .into_iter()
+            .filter(|(m, _)| m.props.get("t").map(String::as_str) == Some("blob"))
+            .collect()
+    }
+
+    #[test]
+    fn two_devices_sync_an_image_through_drive() {
+        let drive = FakeDrive::default();
+        let master = [21u8; 32];
+        let keys = Keys::from_master(&master);
+        let cfg = images_cfg(true);
+        let a = Device::with_images(&master, &cfg, &drive);
+        let b = Device::with_images(&master, &cfg, &drive);
+        let img = crate::images::tests::sample(300, 200, 1);
+        let key = a.copy_image(&img);
+        wait_until("B shows A's image", || {
+            b.image_view() == [(key.clone(), false)]
+        });
+
+        // One blob, named by the keyed id, holding ciphertext only.
+        let blobs = blob_files(&drive);
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(
+            blobs[0].0.name,
+            gdrive::blob_name(&keys.group_id, &keys.blob_id(&key))
+        );
+        assert!(!blobs[0].0.name.contains(&key));
+        assert!(!blobs[0].1.windows(4).any(|w| w == b"\x89PNG"));
+
+        // B stored it like a local copy: sealed files, thumbnail, same pixels.
+        assert_eq!(
+            b.image_files(),
+            [format!("{key}.png.enc"), format!("{key}.thumb.png.enc")]
+        );
+        let raw = std::fs::read(b.store().full_path(&key)).unwrap();
+        assert!(image::load_from_memory(&raw).is_err(), "encrypted at rest");
+        let png = b.store().read_png(&key).unwrap();
+        let back = image::load_from_memory(&png).unwrap().into_rgba8();
+        assert_eq!(back, img);
+        let thumb = b.store().serve_thumb(&format!("/{key}.thumb.png")).unwrap();
+        let thumb = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((thumb.width(), thumb.height()), (192, 128));
+        let item = list(&lock(&b.db), "", 1).unwrap().remove(0);
+        let info = item.image.unwrap();
+        assert_eq!((info.width, info.height), (300, 200));
+        assert_eq!(info.bytes, png.len() as i64);
+
+        // B copies the same image: still one blob (B does not own it).
+        b.copy_image(&img);
+        wait_until("B's re-copy pushed", || b.sync.status().pending == 0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(blob_files(&drive).len(), 1);
+
+        // Pin on B reaches A.
+        {
+            let conn = lock(&b.db);
+            let id = list(&conn, "", 1).unwrap()[0].id;
+            toggle_pin(&conn, id).unwrap();
+            store::record_pin(&conn, id, true).unwrap();
+        }
+        b.sync.poke();
+        wait_until("A sees the pin", || a.image_view() == [(key.clone(), true)]);
+
+        // Delete on A: B drops the row and its files; A, the uploader, deletes the blob.
+        {
+            let conn = lock(&a.db);
+            let id = list(&conn, "", 1).unwrap()[0].id;
+            store::record_delete(&conn, id).unwrap();
+            db::delete(&conn, id).unwrap();
+        }
+        a.sync.poke();
+        wait_until("B sees the delete", || b.image_view().is_empty());
+        wait_until("B's files are gone", || b.image_files().is_empty());
+        wait_until("blob collected", || blob_files(&drive).is_empty());
+
+        // A late joiner gets the tombstone, never the blob.
+        let c = Device::with_images(&master, &cfg, &drive);
+        wait_until("C synced", || {
+            c.sync.status().transports[0].last_sync_at.is_some()
+        });
+        assert!(c.image_view().is_empty());
+    }
+
+    #[test]
+    fn late_joiner_fetches_images_from_a_compacted_state() {
+        let drive = FakeDrive::default();
+        let master = [22u8; 32];
+        let cfg = images_cfg(true);
+        let opts = gdrive::Options {
+            compact_at: 2,
+            ..fast()
+        };
+        let a = Device::build(&master, &cfg, &drive, opts, true);
+        let mut keys = Vec::new();
+        for i in 0..4u8 {
+            keys.push(a.copy_image(&crate::images::tests::sample(20, 10, i)));
+            wait_until("pushed", || a.sync.status().pending == 0);
+        }
+        a.copy("text too");
+        wait_until("pushed", || a.sync.status().pending == 0);
+        let c = Device::build(&master, &cfg, &drive, opts, true);
+        wait_until("C has every image", || c.image_view().len() == 4);
+        assert_eq!(c.view().len(), 5);
+        assert_eq!(blob_files(&drive).len(), 4);
+    }
+
+    #[test]
+    fn image_sync_off_sends_no_ops_or_blobs() {
+        let drive = FakeDrive::default();
+        let master = [23u8; 32];
+        let a = Device::with_images(&master, &images_cfg(false), &drive);
+        let b = Device::with_images(&master, &images_cfg(true), &drive);
+        a.copy_image(&crate::images::tests::sample(40, 30, 3));
+        assert_eq!(a.sync.status().pending, 0, "no op queued");
+        a.copy("text still syncs");
+        wait_until("B gets the text", || b.view().len() == 1);
+        assert!(b.image_view().is_empty());
+        assert!(blob_files(&drive).is_empty());
+
+        // Relay-only mode: image sync needs Drive, so nothing is emitted either.
+        let relay_only = SyncConfig {
+            mode: SyncMode::Relay,
+            relay_url: "ws://127.0.0.1:9".into(),
+            images: true,
+        };
+        let r = Device::with_images(&master, &relay_only, &FakeDrive::default());
+        r.copy_image(&crate::images::tests::sample(40, 30, 4));
+        assert!(!store::is_emitting_images(&lock(&r.db)).unwrap());
+        assert_eq!(
+            store::outbox_len(&lock(&r.db)).unwrap(),
+            0,
+            "no image op for the relay"
+        );
+    }
+
+    #[test]
+    fn tampered_blob_is_rejected() {
+        let drive = FakeDrive::default();
+        let master = [24u8; 32];
+        let cfg = images_cfg(true);
+        let a = Device::with_images(&master, &cfg, &drive);
+        a.copy_image(&crate::images::tests::sample(64, 64, 9));
+        wait_until("blob uploaded", || {
+            blob_files(&drive).len() == 1 && a.sync.status().pending == 0
+        });
+        let (meta, _) = blob_files(&drive).remove(0);
+        drive.tamper(&meta.id);
+
+        let b = Device::with_images(&master, &cfg, &drive);
+        wait_until("B reports the bad blob", || {
+            b.sync.status().transports[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("画像"))
+        });
+        assert!(b.image_view().is_empty());
+        assert!(b.image_files().is_empty());
+        let pending: i64 = lock(&b.db)
+            .query_row("SELECT COUNT(*) FROM sync_image_pending", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(pending, 0, "given up, not retried forever");
     }
 }
