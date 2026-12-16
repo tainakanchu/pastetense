@@ -134,6 +134,10 @@ pub struct Settings {
     pub secret_hold_secs: u32,
     /// Record image copies too (default on).
     pub record_images: bool,
+    /// The user closed the "allow pastetense in Privacy & Security" banner
+    /// (re-shown from Settings).
+    #[serde(default)]
+    pub ax_hint_dismissed: bool,
 }
 
 impl Default for Settings {
@@ -148,6 +152,7 @@ impl Default for Settings {
             secret_hold: false,
             secret_hold_secs: crate::hold::DEFAULT_SECS,
             record_images: true,
+            ax_hint_dismissed: false,
         }
     }
 }
@@ -568,6 +573,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
                 s.secret_hold_secs = v.parse().unwrap_or(s.secret_hold_secs);
             }
             "record_images" => s.record_images = v == "1",
+            "ax_hint_dismissed" => s.ax_hint_dismissed = v == "1",
             _ => {}
         }
     }
@@ -586,6 +592,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("secret_hold", flag(s.secret_hold)),
         ("secret_hold_secs", s.secret_hold_secs.to_string()),
         ("record_images", flag(s.record_images)),
+        ("ax_hint_dismissed", flag(s.ax_hint_dismissed)),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -739,6 +746,7 @@ mod tests {
             secret_hold: true,
             secret_hold_secs: 30,
             record_images: false,
+            ax_hint_dismissed: true,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);

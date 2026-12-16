@@ -110,6 +110,8 @@ export interface Settings {
   secretHoldSecs: number;
   /** Record image copies too (default true). Local only. */
   recordImages: boolean;
+  /** The "allow pastetense" banner was closed (re-shown from Settings). */
+  axHintDismissed: boolean;
 }
 
 /** Google Drive (app-private folder) is the default; the relay adds instant sync. */
@@ -163,12 +165,16 @@ export interface Backend {
   setSettings(settings: Settings): Promise<Settings>;
   hidePanel(): Promise<void>;
   accessibilityTrusted(prompt: boolean): Promise<boolean>;
+  /** macOS: registers the app for key-event permission, hides the panel and opens Privacy & Security. */
+  requestAccessibility(): Promise<boolean>;
   checkUpdate(): Promise<UpdateInfo | null>;
   installUpdate(): Promise<void>;
   /** Fired by Rust when history changed (new capture, settings prune, etc.). */
   onHistoryChanged(cb: () => void): Promise<UnlistenFn>;
   /** Fired by Rust right after the panel is shown. */
   onPanelShown(cb: (view: PanelView) => void): Promise<UnlistenFn>;
+  /** Fired by Rust whenever the panel is hidden. */
+  onPanelHidden(cb: () => void): Promise<UnlistenFn>;
   /** Fired by Rust when a copy was deliberately not recorded. */
   onHoleAdded(cb: (hole: Hole) => void): Promise<UnlistenFn>;
   /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
@@ -194,10 +200,12 @@ const tauriBackend: Backend = {
   setSettings: (settings) => invoke<Settings>("set_settings", { settings }),
   hidePanel: () => invoke<void>("hide_panel"),
   accessibilityTrusted: (prompt) => invoke<boolean>("accessibility_trusted", { prompt }),
+  requestAccessibility: () => invoke<boolean>("request_accessibility"),
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
   onHistoryChanged: (cb) => listen("history-changed", () => cb()),
   onPanelShown: (cb) => listen<PanelView>("panel-shown", (e) => cb(e.payload)),
+  onPanelHidden: (cb) => listen("panel-hidden", () => cb()),
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
@@ -229,6 +237,7 @@ export const api = {
   setSettings: (settings: Settings) => backend().then((b) => b.setSettings(settings)),
   hidePanel: () => backend().then((b) => b.hidePanel()),
   accessibilityTrusted: (prompt: boolean) => backend().then((b) => b.accessibilityTrusted(prompt)),
+  requestAccessibility: () => backend().then((b) => b.requestAccessibility()),
   checkUpdate: () => backend().then((b) => b.checkUpdate()),
   installUpdate: () => backend().then((b) => b.installUpdate()),
   suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),
@@ -243,5 +252,6 @@ export const api = {
 export const events = {
   onHistoryChanged: (cb: () => void) => backend().then((b) => b.onHistoryChanged(cb)),
   onPanelShown: (cb: (view: PanelView) => void) => backend().then((b) => b.onPanelShown(cb)),
+  onPanelHidden: (cb: () => void) => backend().then((b) => b.onPanelHidden(cb)),
   onHoleAdded: (cb: (hole: Hole) => void) => backend().then((b) => b.onHoleAdded(cb)),
 };

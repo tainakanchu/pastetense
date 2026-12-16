@@ -13,10 +13,9 @@ import {
 } from "./lib/entries";
 import { isMac } from "./lib/format";
 import { ItemRow } from "./ItemRow";
-import { ImagePreview } from "./ImagePreview";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
-import { ClipboardIcon, GearIcon, NoResultIcon, PinIcon, SearchIcon, ShieldIcon } from "./icons";
+import { ClipboardIcon, CloseIcon, GearIcon, NoResultIcon, PinIcon, SearchIcon, ShieldIcon } from "./icons";
 
 const LIMIT = 200;
 const MOD = isMac ? "⌘" : "Ctrl+";
@@ -28,6 +27,10 @@ const FLOOD_MS = 320;
 const FLOOD_COOLDOWN_MS = 2000;
 /** How long an expired lid takes to pop out (CSS `lid-pop`). */
 const POP_MS = 180;
+/** Re-check Accessibility trust this often while the banner is up. */
+const AX_POLL_MS = 2000;
+/** An image row opens its preview once the selection rests this long. */
+const EXPAND_DELAY_MS = 250;
 
 const reducedMotion = () =>
   typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -51,6 +54,11 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
   const [axTrusted, setAxTrusted] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(true);
+  /** The permission banner was closed by the user (persisted in settings). */
+  const [axHintDismissed, setAxHintDismissed] = useState(true);
+  /** `data-index` of the image row showing its inline preview, if any. */
+  const [expanded, setExpanded] = useState<number | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [width, setWidth] = useState(0);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
@@ -83,6 +91,13 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       setNotice(String(e));
       return [];
     }
+  }, []);
+
+  const loadAxHint = useCallback(() => {
+    void api
+      .getSettings()
+      .then((s) => setAxHintDismissed(s.axHintDismissed))
+      .catch(() => undefined);
   }, []);
 
   /** One abrupt flash of the core colour. Rate-limited; never under reduced motion. */
@@ -125,6 +140,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         void refresh();
       }),
       events.onPanelShown((v) => {
+        setPanelOpen(true);
         setView(v);
         setQuery("");
         setSelected(0);
@@ -136,13 +152,38 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
           if (list.some((e) => e.kind === "hole" && e.reason === "concealed" && e.at > since)) flood();
         });
         void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
+        loadAxHint();
         fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
       }),
+      events.onPanelHidden(() => setPanelOpen(false)),
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
+    loadAxHint();
     return () => unsubs.forEach((p) => void p.then((un) => un()));
-  }, [refresh, flood]);
+  }, [refresh, flood, loadAxHint]);
+
+  // While the permission banner is up (and the panel open), notice the grant
+  // made in System Settings without the panel having to be reopened.
+  useEffect(() => {
+    if (axTrusted || axHintDismissed || !panelOpen) return;
+    const t = setInterval(() => {
+      void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
+    }, AX_POLL_MS);
+    return () => clearInterval(t);
+  }, [axTrusted, axHintDismissed, panelOpen]);
+
+  const requestAccessibility = useCallback(() => {
+    void api.requestAccessibility().then(setAxTrusted).catch((e) => setNotice(String(e)));
+  }, []);
+
+  const dismissAxHint = useCallback(() => {
+    setAxHintDismissed(true);
+    void api
+      .getSettings()
+      .then((s) => api.setSettings({ ...s, axHintDismissed: true }))
+      .catch((e) => setNotice(String(e)));
+  }, []);
 
   // Countdowns on plugged holes.
   useEffect(() => {
@@ -189,6 +230,17 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   useEffect(() => {
     listRef.current?.querySelector<HTMLElement>(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected]);
+
+  // A selected image row opens its preview in place once the selection rests;
+  // any change of selection closes it at once, so arrowing through stays steady.
+  const selectedEntry = visible[selected];
+  const selectedImage = isImageItem(selectedEntry) ? entryKey(selectedEntry) : null;
+  useEffect(() => {
+    setExpanded(null);
+    if (selectedImage === null || view !== "list") return;
+    const t = setTimeout(() => setExpanded(selected), EXPAND_DELAY_MS);
+    return () => clearTimeout(t);
+  }, [selectedImage, selected, view]);
 
   const paste = useCallback(async (entry: Entry | undefined, mode: PasteMode) => {
     if (!isSelectable(entry) || !entry) return;
@@ -276,6 +328,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       <SettingsView
         onBack={() => {
           setView("list");
+          loadAxHint();
           requestAnimationFrame(() => inputRef.current?.focus());
         }}
         onCleared={() => void refresh()}
@@ -316,16 +369,19 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         </button>
       </div>
 
-      {!axTrusted && (
+      {!axTrusted && !axHintDismissed && (
         <div className="banner" role="status">
           <span className="banner-icon">
             <ShieldIcon />
           </span>
           <span className="banner-text">
-            自動ペーストにはアクセシビリティ権限が必要です。<span className="banner-sub">いまはコピーのみ行います。</span>
+            自動貼り付けが効かない場合は、プライバシーとセキュリティで pastetense を許可してください
           </span>
-          <button className="pill" onClick={() => void api.accessibilityTrusted(true).then(setAxTrusted)}>
-            許可する
+          <button className="pill" onClick={requestAccessibility}>
+            設定を開く
+          </button>
+          <button className="icon-button banner-close" aria-label="案内を閉じる" title="案内を閉じる" onClick={dismissAxHint}>
+            <CloseIcon />
           </button>
         </div>
       )}
@@ -358,6 +414,8 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   index={i}
                   domId={`opt-${key}`}
                   selected={i === selected}
+                  expanded={i === expanded && i === selected}
+                  listWidth={width}
                   ordinal={ordinals.get(i) ?? null}
                   query={query}
                   now={now}
@@ -404,9 +462,6 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         )}
         <li className="list-fill" role="presentation" aria-hidden />
       </ul>
-      {isImageItem(active) && (
-        <ImagePreview image={active.image} index={selected} panelRef={panelRef} listRef={listRef} />
-      )}
 
       <div className="footer" aria-hidden>
         <span>

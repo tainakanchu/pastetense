@@ -113,6 +113,7 @@ pub fn run() {
             commands::suspend_hotkey,
             commands::hide_panel,
             commands::accessibility_trusted,
+            commands::request_accessibility,
             commands::check_update,
             commands::install_update,
             commands::sync_status,

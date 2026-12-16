@@ -125,21 +125,23 @@ pub async fn paste_held(
 
 /// Hide the panel, give focus back and (for `Paste`) send the paste keystroke.
 async fn finish_paste(app: AppHandle, mode: PasteMode) -> CmdResult<PasteResult> {
+    // The keystroke is sent even when the trust check says no: on macOS 27.3+
+    // a permission scoped to chosen apps ("System & App Protection Override")
+    // may still let it through while AXIsProcessTrusted() reports false. If
+    // the OS drops it, the item is still on the clipboard (= copy only).
     let trusted = platform::accessibility_trusted(false);
-    let send_keys = mode == PasteMode::Paste && trusted;
+    let send_keys = mode == PasteMode::Paste;
     let worker_app = app.clone();
     let pasted = tauri::async_runtime::spawn_blocking(move || {
         panel::hide_restore_and_paste(&worker_app, send_keys)
     })
     .await
     .map_err(err)?;
+    eprintln!("pastetense: paste: mode={mode:?} trusted={trusted} keystroke={pasted:?}");
 
-    let message = match (&pasted, mode, trusted) {
-        (Err(e), _, _) => Some(format!("貼り付けに失敗しました（コピーのみ）: {e}")),
-        (Ok(_), PasteMode::Paste, false) => {
-            Some("アクセシビリティ権限がないためコピーのみ行いました".into())
-        }
-        _ => None,
+    let message = match &pasted {
+        Err(e) => Some(format!("貼り付けに失敗しました（コピーのみ）: {e}")),
+        Ok(_) => None,
     };
     Ok(PasteResult {
         pasted: pasted.unwrap_or(false),
@@ -286,6 +288,34 @@ pub fn hide_panel(app: AppHandle) {
 #[tauri::command]
 pub fn accessibility_trusted(prompt: bool) -> bool {
     platform::accessibility_trusted(prompt)
+}
+
+/// System Settings › Privacy & Security. No anchor: the switch lives under
+/// "Accessibility" on macOS 26 but "System & App Protection Override" from 27.3,
+/// and the old `?Privacy_Accessibility` anchor opens the wrong pane there.
+#[cfg(target_os = "macos")]
+const PRIVACY_SETTINGS_URL: &str = "x-apple.systempreferences:com.apple.preference.security";
+
+/// Asks for the permission to send synthetic key events. macOS shows its own
+/// prompt only once per app identity, so after registering the app in the list
+/// (prompt), always open Privacy & Security and hide the panel so it does not cover it.
+/// Returns whether access is already granted. Other platforms need nothing.
+#[tauri::command]
+pub fn request_accessibility(app: AppHandle) -> bool {
+    if platform::accessibility_trusted(true) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        panel::hide(&app);
+        if let Err(e) = app.opener().open_url(PRIVACY_SETTINGS_URL, None::<&str>) {
+            eprintln!("pastetense: open System Settings: {e}");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = app;
+    false
 }
 
 #[tauri::command]

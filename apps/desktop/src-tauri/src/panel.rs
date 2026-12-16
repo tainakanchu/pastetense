@@ -16,6 +16,7 @@ use crate::state::{lock, AppState};
 
 pub const LABEL: &str = "panel";
 pub const PANEL_SHOWN: &str = "panel-shown";
+pub const PANEL_HIDDEN: &str = "panel-hidden";
 /// Fallback path: time for the re-activated app to take focus before Cmd/Ctrl+V.
 #[cfg_attr(windows, allow(dead_code))]
 const RESTORE_DELAY: Duration = Duration::from_millis(100);
@@ -60,6 +61,11 @@ pub fn show(app: &AppHandle, view: &str) {
 }
 
 pub fn hide(app: &AppHandle) {
+    hide_window(app);
+    let _ = app.emit_to(LABEL, PANEL_HIDDEN, ());
+}
+
+fn hide_window(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     if macos::hide(app) {
         return;
@@ -146,7 +152,14 @@ fn send_paste_shortcut() -> Result<(), String> {
         open_prompt_to_get_permissions: false,
         ..Settings::default()
     };
-    let mut enigo = Enigo::new(&settings).map_err(|e| e.to_string())?;
+    let mut enigo = match Enigo::new(&settings) {
+        Ok(enigo) => enigo,
+        // enigo refuses outright without Accessibility trust; post the events
+        // ourselves, since a scoped permission may still let them through.
+        #[cfg(target_os = "macos")]
+        Err(enigo::NewConError::NoPermission) => return platform::post_paste_keystroke(),
+        Err(e) => return Err(e.to_string()),
+    };
 
     #[cfg(target_os = "macos")]
     let (modifier, v) = (Key::Meta, Key::Unicode('v'));

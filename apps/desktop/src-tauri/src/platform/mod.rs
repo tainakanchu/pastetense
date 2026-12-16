@@ -9,7 +9,8 @@
 //! - `write_image(png)`: put an image on the clipboard
 //! - `watch_lock_and_sleep(cb)`: call `cb` when the screen locks or the machine goes to sleep
 //! - `frontmost_app()` / `restore_app()`: remember and re-activate the app that had focus
-//! - `accessibility_trusted(prompt)`: whether we may send synthetic key events
+//! - `accessibility_trusted(prompt)`: whether we may send synthetic key events (always true off macOS,
+//!   so the permission banner never shows there)
 
 pub mod markers;
 pub use markers::Marker;

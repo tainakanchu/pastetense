@@ -64,6 +64,14 @@ export function NoResultIcon() {
   );
 }
 
+export function CloseIcon() {
+  return (
+    <svg {...base} width={12} height={12} viewBox="0 0 12 12" strokeWidth={1.5}>
+      <path d="m3 3 6 6M9 3 3 9" />
+    </svg>
+  );
+}
+
 export function ShieldIcon() {
   return (
     <svg {...base} width={15} height={15} viewBox="0 0 16 16" strokeWidth={1.5}>

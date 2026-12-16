@@ -194,3 +194,57 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
         unsafe { AXIsProcessTrustedWithOptions(ptr.cast()) != 0 }
     })
 }
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventCreateKeyboardEvent(source: *mut c_void, keycode: u16, key_down: bool)
+        -> *mut c_void;
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFRelease(cf: *const c_void);
+}
+
+/// Posts ⌘V as raw CGEvents, without the Accessibility pre-check that enigo
+/// makes. Used when `AXIsProcessTrusted()` is false: on macOS 27.3+ a
+/// permission scoped to chosen apps can still deliver the events, otherwise the
+/// OS silently drops them (CGEventPost reports nothing either way).
+/// The V key is the ANSI/JIS key code (layout-independent shortcuts match it on
+/// QWERTY-family and "Dvorak – QWERTY ⌘" layouts).
+pub fn post_paste_keystroke() -> Result<(), String> {
+    const COMBINED_SESSION_STATE: i32 = 0;
+    const HID_EVENT_TAP: u32 = 0;
+    const KEY_COMMAND: u16 = 0x37;
+    const KEY_V: u16 = 0x09;
+    const FLAG_COMMAND: u64 = 0x0010_0000;
+
+    // SAFETY: plain CoreGraphics calls; every created object is released once.
+    unsafe {
+        let source = CGEventSourceCreate(COMBINED_SESSION_STATE);
+        let steps = [
+            (KEY_COMMAND, true, FLAG_COMMAND),
+            (KEY_V, true, FLAG_COMMAND),
+            (KEY_V, false, FLAG_COMMAND),
+            (KEY_COMMAND, false, 0),
+        ];
+        let mut result = Ok(());
+        for (key, down, flags) in steps {
+            let event = CGEventCreateKeyboardEvent(source, key, down);
+            if event.is_null() {
+                result = Err("could not create a key event".to_string());
+                continue;
+            }
+            CGEventSetFlags(event, flags);
+            CGEventPost(HID_EVENT_TAP, event);
+            CFRelease(event);
+        }
+        if !source.is_null() {
+            CFRelease(source);
+        }
+        result
+    }
+}

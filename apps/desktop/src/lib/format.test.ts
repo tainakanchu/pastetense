@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStatus } from "./api";
-import { fitBox, formatBytes, imageLabel, relativeTime, syncAgo, syncStatusLine, syncStatusTone, truncatePreview } from "./format";
+import { fitBox, formatBytes, imageLabel, previewLayout, relativeTime, syncAgo, syncStatusLine, syncStatusTone, thumbWidth, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -136,5 +136,23 @@ describe("fitBox", () => {
     expect(fitBox(16, 16, 52, 28)).toEqual({ width: 16, height: 16 });
     expect(fitBox(8000, 1, 52, 28)).toEqual({ width: 52, height: 4 });
     expect(fitBox(0, 0, 52, 28)).toEqual({ width: 28, height: 28 });
+  });
+});
+
+describe("thumbWidth", () => {
+  it("keeps the shape between square and 44px wide", () => {
+    expect(thumbWidth(1280, 720)).toBe(44);
+    expect(thumbWidth(1000, 800)).toBe(35);
+    expect(thumbWidth(2784, 3044)).toBe(28);
+    expect(thumbWidth(16, 16)).toBe(28);
+    expect(thumbWidth(0, 0)).toBe(28);
+  });
+});
+
+describe("previewLayout", () => {
+  it("caps the preview at 160px tall and the row's inner width", () => {
+    expect(previewLayout({ width: 2784, height: 3044 }, 600)).toEqual({ box: { width: 146, height: 160 }, rowHeight: 204 });
+    expect(previewLayout({ width: 4000, height: 500 }, 432)).toEqual({ box: { width: 400, height: 50 }, rowHeight: 94 });
+    expect(previewLayout({ width: 40, height: 20 }, 600).box).toEqual({ width: 40, height: 20 });
   });
 });

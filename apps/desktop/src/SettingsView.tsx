@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
+import { isMac } from "./lib/format";
 import { HotkeyField } from "./HotkeyField";
 import { SyncSection } from "./SyncSection";
 
@@ -203,6 +204,19 @@ export function SettingsView({ onBack, onCleared }: Props) {
           <SyncSection settings={settings} save={save} />
 
           <section className="group" aria-label="メンテナンス">
+            {isMac && settings.axHintDismissed && (
+              <div className="field">
+                <span>
+                  自動貼り付けの許可
+                  <span className="field-hint">閉じた案内をパネル上部に戻します</span>
+                </span>
+                <span className="field-control">
+                  <button className="button" onClick={() => void save({ ...settings, axHintDismissed: false })}>
+                    権限の案内を表示
+                  </button>
+                </span>
+              </div>
+            )}
             <div className="field">
               <span>
                 アップデート

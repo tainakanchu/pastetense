@@ -142,6 +142,7 @@ let settings: Settings = {
   secretHold: scenario === "plug",
   secretHoldSecs: HOLD_SECS,
   recordImages: true,
+  axHintDismissed: false,
 };
 let fingerprint: string | null = "7f3a-c21e";
 // `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.
@@ -182,6 +183,7 @@ let axTrusted = scenario !== "noax";
 const listeners = {
   history: new Set<Listener<void>>(),
   shown: new Set<Listener<PanelView>>(),
+  hidden: new Set<Listener<void>>(),
   hole: new Set<Listener<Hole>>(),
 };
 
@@ -259,10 +261,17 @@ export const mockBackend: Backend = {
     if (prompt) axTrusted = true;
     return delay(axTrusted);
   },
+  // Like macOS: nothing is granted yet; the user flips the switch in System Settings
+  // a moment later, which the panel notices by polling.
+  requestAccessibility: () => {
+    if (!axTrusted) setTimeout(() => (axTrusted = true), 3000);
+    return delay(axTrusted);
+  },
   checkUpdate: () => delay(null, 400),
   installUpdate: () => delay(undefined),
   onHistoryChanged: (cb) => on(listeners.history, cb as Listener<void>),
   onPanelShown: (cb) => on(listeners.shown, cb),
+  onPanelHidden: (cb) => on(listeners.hidden, cb as Listener<void>),
   onHoleAdded: (cb) => on(listeners.hole, cb),
   suspendHotkey: () => delay(undefined),
   syncStatus: () => delay(syncStatus()),
@@ -329,5 +338,8 @@ export const mockControls = {
   },
   showPanel(view: PanelView = "list") {
     listeners.shown.forEach((cb) => cb(view));
+  },
+  hidePanel() {
+    listeners.hidden.forEach((cb) => cb());
   },
 };

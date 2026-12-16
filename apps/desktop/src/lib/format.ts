@@ -103,3 +103,26 @@ export function fitBox(width: number, height: number, maxW: number, maxH: number
     height: Math.max(4, Math.round(height * scale)),
   };
 }
+
+/** Row thumbnails: always 28px tall, as wide as the image's shape allows up to 44px (cropped to fill). */
+export const THUMB = { height: 28, minWidth: 28, maxWidth: 44 } as const;
+/** The inline preview of a selected image row is at most this tall. */
+export const PREVIEW_MAX_H = 160;
+const ROW_H = 36;
+/** Row padding (6+6) plus row-inner padding (10+10). */
+const ROW_INSET_X = 32;
+/** Space below the preview, inside the selection. */
+const PREVIEW_PAD_B = 8;
+
+export function thumbWidth(width: number, height: number): number {
+  if (!(width > 0 && height > 0)) return THUMB.minWidth;
+  const w = Math.round((THUMB.height * width) / height);
+  return Math.min(THUMB.maxWidth, Math.max(THUMB.minWidth, w));
+}
+
+/** Size of the inline preview, and the height the row grows to while it shows. */
+export function previewLayout(image: { width: number; height: number }, listWidth: number) {
+  const maxW = Math.max(80, (listWidth || 400) - ROW_INSET_X);
+  const box = fitBox(image.width, image.height, maxW, PREVIEW_MAX_H);
+  return { box, rowHeight: ROW_H + box.height + PREVIEW_PAD_B };
+}

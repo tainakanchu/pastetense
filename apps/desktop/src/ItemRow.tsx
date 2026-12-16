@@ -1,7 +1,7 @@
-import { memo, type ReactNode } from "react";
+import { memo, useEffect, useRef, type ReactNode } from "react";
 import type { Item } from "./lib/api";
 import { isImageItem, lineCount, urlParts } from "./lib/entries";
-import { fitBox, formatBytes, imageLabel, relativeTime, truncatePreview } from "./lib/format";
+import { formatBytes, imageLabel, previewLayout, relativeTime, thumbWidth, truncatePreview } from "./lib/format";
 import { PinIcon } from "./icons";
 
 interface Props {
@@ -9,6 +9,10 @@ interface Props {
   index: number;
   domId: string;
   selected: boolean;
+  /** Selected image row whose selection has rested: show the preview in place. */
+  expanded: boolean;
+  /** Content width of the list, for sizing the preview. */
+  listWidth: number;
   /** 1–9 shortcut digit, or null. */
   ordinal: number | null;
   query: string;
@@ -17,8 +21,11 @@ interface Props {
   onActivate: (item: Item, shift: boolean) => void;
 }
 
-/** Thumbnails fit this box inside the 36px row. */
-export const THUMB_BOX = { width: 46, height: 28 } as const;
+/** Matches the `.row.expanded` height transition. */
+const EXPAND_MS = 160;
+
+const reducedMotion = () =>
+  typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 /** Wraps case-insensitive occurrences of `query` in <mark>. */
 function highlight(text: string, query: string): ReactNode {
@@ -64,13 +71,10 @@ function TextBody({ item, query }: { item: Item; query: string }) {
 }
 
 function ImageBody({ image }: { image: NonNullable<Item["image"]> }) {
-  const box = fitBox(image.width, image.height, THUMB_BOX.width, THUMB_BOX.height);
   return (
     <>
-      <span className="thumb-slot" aria-hidden>
-        <span className="thumb" style={{ width: box.width, height: box.height }}>
-          <img src={image.thumbUrl} alt="" decoding="async" loading="lazy" draggable={false} />
-        </span>
+      <span className="thumb" aria-hidden style={{ width: thumbWidth(image.width, image.height) }}>
+        <img src={image.thumbUrl} alt="" decoding="async" loading="lazy" draggable={false} />
       </span>
       <span className="text image-label">
         画像
@@ -84,35 +88,67 @@ function ImageBody({ image }: { image: NonNullable<Item["image"]> }) {
   );
 }
 
-export const ItemRow = memo(function ItemRow({ item, index, domId, selected, ordinal, query, now, onHover, onActivate }: Props) {
+export const ItemRow = memo(function ItemRow({
+  item,
+  index,
+  domId,
+  selected,
+  expanded,
+  listWidth,
+  ordinal,
+  query,
+  now,
+  onHover,
+  onActivate,
+}: Props) {
   const image = isImageItem(item) ? item.image : undefined;
+  const open = expanded && image !== undefined;
+  const preview = image ? previewLayout(image, listWidth) : undefined;
+  const ref = useRef<HTMLLIElement>(null);
+
+  // Once grown, keep the whole row (preview included) in view.
+  useEffect(() => {
+    if (!open) return;
+    const t = setTimeout(() => ref.current?.scrollIntoView({ block: "nearest" }), reducedMotion() ? 0 : EXPAND_MS + 20);
+    return () => clearTimeout(t);
+  }, [open]);
+
   const title = image
     ? imageLabel(image)
     : `${item.charCount.toLocaleString()} 文字${lineCount(item) > 1 ? ` · ${lineCount(item)} 行` : ""}`;
 
   return (
     <li
+      ref={ref}
       id={domId}
       role="option"
       aria-selected={selected}
       aria-label={image ? imageLabel(image) : undefined}
       data-index={index}
-      className={[selected ? "row selected" : "row", image ? "row-image" : ""].filter(Boolean).join(" ")}
+      className={["row", selected && "selected", image && "row-image", open && "expanded"].filter(Boolean).join(" ")}
+      style={open && preview ? { height: preview.rowHeight } : undefined}
       onMouseMove={() => onHover(index)}
       onClick={(e) => onActivate(item, e.shiftKey)}
       title={title}
     >
       <div className="row-inner">
-        {item.pinned && (
-          <span className="pin" aria-label="ピン留め">
-            <PinIcon />
+        <div className="row-line">
+          {item.pinned && (
+            <span className="pin" aria-label="ピン留め">
+              <PinIcon />
+            </span>
+          )}
+          {image ? <ImageBody image={image} /> : <TextBody item={item} query={query} />}
+          <span className="meta">{relativeTime(item.lastUsedAt, now)}</span>
+          <span className="ordinal" aria-hidden>
+            {ordinal ?? ""}
           </span>
+        </div>
+        {open && image && preview && (
+          <div className="row-preview" aria-hidden style={{ width: preview.box.width, height: preview.box.height }}>
+            <img src={image.thumbUrl} alt="" decoding="async" draggable={false} />
+          </div>
         )}
-        {image ? <ImageBody image={image} /> : <TextBody item={item} query={query} />}
-        <span className="meta">{relativeTime(item.lastUsedAt, now)}</span>
-        <span className="ordinal" aria-hidden>
-          {ordinal ?? ""}
-        </span>
       </div>
     </li>
   );
