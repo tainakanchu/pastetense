@@ -156,8 +156,8 @@ export function SettingsView({ onBack, onCleared }: Props) {
             <label className="field toggle">
               <span>
                 貼り付け後にクリップボードを元に戻す
-                <span className="field-hint">
-                  履歴から貼り付けても、直前にコピーしていた内容を残します。遅いアプリでは戻した内容が貼られることがあります。
+                <span className="field-hint phrases">
+                  履歴から貼り付けても、直前にコピーしていた内容を残します。遅いアプリでは、戻した内容が貼られることがあります。
                 </span>
               </span>
               <input
