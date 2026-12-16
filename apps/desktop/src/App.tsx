@@ -12,6 +12,7 @@ import {
   visibleEntries,
 } from "./lib/entries";
 import { isMac } from "./lib/format";
+import { expansionAfterSelect, isExpandToggle, toggleExpansion } from "./lib/expand";
 import { ItemRow } from "./ItemRow";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
@@ -57,8 +58,10 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const [panelOpen, setPanelOpen] = useState(true);
   /** The permission banner was closed by the user (persisted in settings). */
   const [axHintDismissed, setAxHintDismissed] = useState(true);
-  /** `data-index` of the image row showing its inline preview, if any. */
-  const [expanded, setExpanded] = useState<number | null>(null);
+  /** `entryKey` of the (selected) row shown expanded in place, if any. */
+  const [expanded, setExpanded] = useState<string | null>(null);
+  /** Pending "open the image preview once the selection rests" timer. */
+  const autoExpandRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [width, setWidth] = useState(0);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
@@ -91,6 +94,14 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       setNotice(String(e));
       return [];
     }
+  }, []);
+
+  /** One-time message from the backend (e.g. the history was started over). */
+  const loadNotice = useCallback(() => {
+    void api
+      .takeNotice()
+      .then((n) => n && setNotice(n))
+      .catch(() => undefined);
   }, []);
 
   const loadAxHint = useCallback(() => {
@@ -153,6 +164,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         });
         void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
         loadAxHint();
+        loadNotice();
         fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
       }),
@@ -160,8 +172,9 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
     loadAxHint();
+    loadNotice();
     return () => unsubs.forEach((p) => void p.then((un) => un()));
-  }, [refresh, flood, loadAxHint]);
+  }, [refresh, flood, loadAxHint, loadNotice]);
 
   // While the permission banner is up (and the panel open), notice the grant
   // made in System Settings without the panel having to be reopened.
@@ -232,15 +245,24 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   }, [selected]);
 
   // A selected image row opens its preview in place once the selection rests;
-  // any change of selection closes it at once, so arrowing through stays steady.
+  // any change of selection closes whatever was expanded at once, so arrowing
+  // through stays steady. Space / ⌘↓ toggle the selected row right away.
   const selectedEntry = visible[selected];
-  const selectedImage = isImageItem(selectedEntry) ? entryKey(selectedEntry) : null;
+  const selectedKey = selectedEntry ? entryKey(selectedEntry) : null;
+  const selectedIsImage = isImageItem(selectedEntry);
   useEffect(() => {
-    setExpanded(null);
-    if (selectedImage === null || view !== "list") return;
-    const t = setTimeout(() => setExpanded(selected), EXPAND_DELAY_MS);
+    setExpanded((cur) => expansionAfterSelect(cur, selectedKey));
+    if (!selectedIsImage || view !== "list") return;
+    const t = setTimeout(() => setExpanded(selectedKey), EXPAND_DELAY_MS);
+    autoExpandRef.current = t;
     return () => clearTimeout(t);
-  }, [selectedImage, selected, view]);
+  }, [selectedKey, selectedIsImage, view]);
+
+  const toggleExpanded = useCallback(() => {
+    if (autoExpandRef.current !== null) clearTimeout(autoExpandRef.current);
+    autoExpandRef.current = null;
+    setExpanded((cur) => toggleExpansion(cur, isItem(selectedEntry) ? entryKey(selectedEntry) : null));
+  }, [selectedEntry]);
 
   const paste = useCallback(async (entry: Entry | undefined, mode: PasteMode) => {
     if (!isSelectable(entry) || !entry) return;
@@ -276,7 +298,11 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       const mod = isMac ? e.metaKey : e.ctrlKey;
       const current = visible[selected];
       const currentItem = isItem(current) ? current : undefined;
-      if (e.key === "ArrowDown") {
+      if (isExpandToggle(e, queryRef.current, isMac)) {
+        // Space with an empty search box is never typed, even on a hole.
+        e.preventDefault();
+        toggleExpanded();
+      } else if (e.key === "ArrowDown") {
         e.preventDefault();
         setSelected((s) => stepSelection(visible, s, 1));
       } else if (e.key === "ArrowUp") {
@@ -308,7 +334,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         setView("settings");
       }
     },
-    [visible, selected, view, paste, refresh, ordinals],
+    [visible, selected, view, paste, refresh, ordinals, toggleExpanded],
   );
 
   useEffect(() => {
@@ -414,7 +440,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   index={i}
                   domId={`opt-${key}`}
                   selected={i === selected}
-                  expanded={i === expanded && i === selected}
+                  expanded={key === expanded && i === selected}
                   listWidth={width}
                   ordinal={ordinals.get(i) ?? null}
                   query={query}
@@ -469,6 +495,16 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         </span>
         <span>
           <kbd>⇧↵</kbd>コピー
+        </span>
+        <span>
+          {query === "" ? (
+            <kbd className="kbd-space" title="Space">
+              ␣
+            </kbd>
+          ) : (
+            <kbd>{MOD}↓</kbd>
+          )}
+          展開
         </span>
         <span>
           <kbd>{MOD}P</kbd>ピン

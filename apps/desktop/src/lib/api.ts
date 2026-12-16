@@ -160,6 +160,10 @@ export type PanelView = "list" | "settings";
 
 export interface Backend {
   listItems(query: string, limit: number): Promise<Entry[]>;
+  /** Full text of a text item (rows only carry a preview); null for images / gone rows. */
+  getItemText(id: number): Promise<string | null>;
+  /** A one-time message from the backend (e.g. the history was started over); null if none. */
+  takeNotice(): Promise<string | null>;
   pasteItem(id: number, mode: PasteMode): Promise<PasteResult>;
   /** Paste the secret held for a plugged hole. Rejects once it has expired. */
   pasteHeld(holeId: string, mode: PasteMode): Promise<PasteResult>;
@@ -196,6 +200,8 @@ export interface Backend {
 
 const tauriBackend: Backend = {
   listItems: (query, limit) => invoke<Entry[]>("list_items", { query, limit }),
+  getItemText: (id) => invoke<string | null>("get_item_text", { id }),
+  takeNotice: () => invoke<string | null>("take_notice"),
   pasteItem: (id, mode) => invoke<PasteResult>("paste_item", { id, mode }),
   pasteHeld: (holeId, mode) => invoke<PasteResult>("paste_held", { holeId, mode }),
   togglePin: (id) => invoke<boolean>("toggle_pin", { id }),
@@ -233,6 +239,8 @@ function backend(): Promise<Backend> {
 
 export const api = {
   listItems: (query: string, limit = 200) => backend().then((b) => b.listItems(query, limit)),
+  getItemText: (id: number) => backend().then((b) => b.getItemText(id)),
+  takeNotice: () => backend().then((b) => b.takeNotice()),
   pasteItem: (id: number, mode: PasteMode) => backend().then((b) => b.pasteItem(id, mode)),
   pasteHeld: (holeId: string, mode: PasteMode) => backend().then((b) => b.pasteHeld(holeId, mode)),
   togglePin: (id: number) => backend().then((b) => b.togglePin(id)),

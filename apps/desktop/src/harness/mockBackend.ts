@@ -62,12 +62,15 @@ let nextItemId = 1;
 let nextHoleId = 1;
 let items: Item[] = [];
 let holes: Hole[] = [];
+/** Full texts (items only carry a preview, like the real backend). */
+const fullText = new Map<number, string>();
 
 function makeItem(text: string, at: number, pinned = false): Item {
+  fullText.set(nextItemId, text);
   return {
     kind: "item",
     id: nextItemId++,
-    preview: text.slice(0, 400),
+    preview: Array.from(text).slice(0, 300).join(""),
     createdAt: at,
     lastUsedAt: at,
     pinned,
@@ -89,6 +92,31 @@ function makeImage(name: SampleName, at: number, pinned = false): Item {
     image: sampleImage(name),
   };
 }
+
+/** `?scenario=expand`: long texts on top (Space expands the selected row). */
+const LONG_CODE = `import { memo, useEffect, useRef } from "react";
+import type { Item } from "./lib/api";
+
+/** Rows grow in place to show the full text. */
+export function expandedHeight(lines: number, lineHeight = 18): number {
+  const visible = Math.min(lines, MAX_LINES);
+  if (visible <= 0) return ROW_H;
+  return ROW_H + visible * lineHeight + PAD_B;
+}
+
+export const ItemRow = memo(function ItemRow({ item, expanded }: Props) {
+  const ref = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (!expanded) return;
+    ref.current?.scrollIntoView({ block: "nearest" });
+  }, [expanded]);
+  return <li ref={ref} aria-expanded={expanded}>{item.preview}</li>;
+});`;
+const LONG_JA =
+  "来週の定例について共有します。開始時刻を 15 時から 16 時に変更し、会場は 3 階の大会議室に移ります。\n" +
+  "議題は (1) 新しい履歴の暗号化の進捗、(2) Space キーでの展開表示の操作感、(3) Windows 版の配布手順の見直し、の三つです。" +
+  "資料は前日までに共有フォルダへ置いてください。オンラインで参加する方は、いつもの会議リンクをお使いください。\n" +
+  "欠席の場合は、前日の 18 時までにご連絡をお願いします。";
 
 /** `?scenario=images`: image copies mixed into the default history. */
 const IMAGES: [number, SampleName][] = [
@@ -122,6 +150,11 @@ function seed() {
   }
   if (scenario === "images") {
     for (const [ago, name] of IMAGES) items.push(makeImage(name, now - ago));
+  }
+  if (scenario === "expand") {
+    items.push(makeItem(LONG_CODE, now - 20_000));
+    items.push(makeItem(LONG_JA, now - 40_000));
+    items.push(makeImage("screenshot", now - 50_000));
   }
   if (scenario === "plug") {
     // Copied from a password manager 48 s ago: 1:12 left of 2:00.
@@ -206,7 +239,7 @@ function list(query: string, limit: number): Entry[] {
   const rest = items.filter((i) => !i.pinned);
   if (q) {
     return [...pinned, ...rest.sort((a, b) => b.lastUsedAt - a.lastUsedAt)]
-      .filter((i) => i.preview.toLowerCase().includes(q))
+      .filter((i) => (fullText.get(i.id) ?? i.preview).toLowerCase().includes(q))
       .slice(0, limit);
   }
   const timeOf = (e: Item | Hole) => (e.kind === "item" ? e.lastUsedAt : e.at);
@@ -216,8 +249,18 @@ function list(query: string, limit: number): Entry[] {
 
 const delay = <T>(v: T, ms = 0) => new Promise<T>((r) => setTimeout(() => r(v), ms));
 
+/** `?scenario=keyreset`: the backend started a new history (its key was gone). */
+let notice: string | null =
+  scenario === "keyreset" ? "履歴の鍵が見つからないため、新しい履歴を始めました" : null;
+
 export const mockBackend: Backend = {
   listItems: (query, limit) => delay(list(query, limit)),
+  getItemText: (id) => delay(fullText.get(id) ?? null, 30),
+  takeNotice: () => {
+    const n = notice;
+    notice = null;
+    return delay(n);
+  },
   pasteItem: (id, mode) => {
     const it = items.find((i) => i.id === id);
     if (it) it.lastUsedAt = Date.now();
@@ -332,6 +375,10 @@ export const mockControls = {
   addImage(name: SampleName = "screenshot") {
     items.push(makeImage(name, Date.now()));
     emitHistory();
+  },
+  /** A notice the next `takeNotice` returns. */
+  setNotice(text: string) {
+    notice = text;
   },
   addItem(text: string) {
     items.push(makeItem(text, Date.now()));

@@ -62,6 +62,12 @@ pub async fn list_items(
     Ok(entries)
 }
 
+/// Full text of a text item, for the expanded row (`None` for images / missing rows).
+#[tauri::command]
+pub async fn get_item_text(state: State<'_, AppState>, id: i64) -> CmdResult<Option<String>> {
+    db::content(&state.db(), id).map_err(err)
+}
+
 /// A message the UI shows once (see `db::set_notice`).
 #[tauri::command]
 pub async fn take_notice(state: State<'_, AppState>) -> CmdResult<Option<String>> {

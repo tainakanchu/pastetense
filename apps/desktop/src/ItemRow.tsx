@@ -1,6 +1,7 @@
-import { memo, useEffect, useRef, type ReactNode } from "react";
-import type { Item } from "./lib/api";
+import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { api, type Item } from "./lib/api";
 import { isImageItem, lineCount, urlParts } from "./lib/entries";
+import { expandedText, looksLikeCode } from "./lib/expand";
 import { formatBytes, imageLabel, previewLayout, relativeTime, thumbWidth, truncatePreview } from "./lib/format";
 import { PinIcon } from "./icons";
 
@@ -9,7 +10,10 @@ interface Props {
   index: number;
   domId: string;
   selected: boolean;
-  /** Selected image row whose selection has rested: show the preview in place. */
+  /**
+   * Selected row shown expanded in place: images show a larger preview (after
+   * the selection rests, or at once with Space), texts their full text.
+   */
   expanded: boolean;
   /** Content width of the list, for sizing the preview. */
   listWidth: number;
@@ -23,6 +27,11 @@ interface Props {
 
 /** Matches the `.row.expanded` height transition. */
 const EXPAND_MS = 160;
+/** Collapsed row height (`--row-h`) and the space below the expanded text. */
+const ROW_H = 36;
+const TEXT_PAD_B = 8;
+/** `.row-text-body` line height. */
+const TEXT_LINE_H = 18;
 
 const reducedMotion = () =>
   typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -70,6 +79,87 @@ function TextBody({ item, query }: { item: Item; query: string }) {
   );
 }
 
+/** Single line while expanded: the text itself is shown below. */
+function TextSummary({ item }: { item: Item }) {
+  const lines = lineCount(item);
+  return (
+    <span className="text text-summary">
+      {item.charCount.toLocaleString()} 文字
+      {lines > 1 && (
+        <>
+          <span className="image-sep">·</span>
+          {lines.toLocaleString()} 行
+        </>
+      )}
+    </span>
+  );
+}
+
+/**
+ * The full text of an expanded row: up to `EXPANDED_LINES` lines, scrollable,
+ * with "…さらに N 行" while lines are hidden below. Fetched when opened.
+ */
+function ExpandedText({ item, query, onHeight }: { item: Item; query: string; onHeight: (h: number) => void }) {
+  const [full, setFull] = useState<string | null>(null);
+  /** Lines hidden below the visible part (shrinks as the box is scrolled). */
+  const [below, setBelow] = useState(0);
+  /** The text is taller than the box (the note line stays while scrolling). */
+  const [overflows, setOverflows] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let live = true;
+    api
+      .getItemText(item.id)
+      .then((t) => live && setFull(t))
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, [item.id]);
+
+  const source = full ?? item.preview;
+  const { text, omittedChars } = expandedText(source);
+  const code = looksLikeCode(source);
+
+  const measure = () => {
+    const box = boxRef.current;
+    if (!box) return;
+    const hidden = box.scrollHeight - box.clientHeight - box.scrollTop;
+    setBelow(hidden > 2 ? Math.ceil(hidden / TEXT_LINE_H) : 0);
+    setOverflows(box.scrollHeight - box.clientHeight > 2);
+  };
+  useLayoutEffect(() => {
+    measure();
+    if (wrapRef.current) onHeight(wrapRef.current.offsetHeight);
+  });
+
+  return (
+    <div className="row-text" ref={wrapRef}>
+      <div
+        className={code ? "row-text-body code" : "row-text-body"}
+        ref={boxRef}
+        onScroll={measure}
+        // Scrolling or selecting inside the text is not a click on the row (paste).
+        onClick={(e) => e.stopPropagation()}
+      >
+        {highlight(text, query)}
+        {omittedChars > 0 && <span className="row-text-cut">…</span>}
+      </div>
+      {(overflows || omittedChars > 0) && (
+        <div className="row-text-more">
+          {below > 0
+            ? `…さらに ${below.toLocaleString()} 行`
+            : omittedChars > 0
+              ? `以降 ${omittedChars.toLocaleString()} 文字は省略`
+              : ""}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ImageBody({ image }: { image: NonNullable<Item["image"]> }) {
   return (
     <>
@@ -102,16 +192,28 @@ export const ItemRow = memo(function ItemRow({
   onActivate,
 }: Props) {
   const image = isImageItem(item) ? item.image : undefined;
-  const open = expanded && image !== undefined;
+  const open = expanded;
   const preview = image ? previewLayout(image, listWidth) : undefined;
   const ref = useRef<HTMLLIElement>(null);
+  /** Measured height of the expanded text block. */
+  const [textHeight, setTextHeight] = useState<number | null>(null);
+  useEffect(() => {
+    if (!open) setTextHeight(null);
+  }, [open]);
+  const rowHeight = !open
+    ? undefined
+    : preview
+      ? preview.rowHeight
+      : textHeight !== null
+        ? ROW_H + textHeight + TEXT_PAD_B
+        : undefined;
 
   // Once grown, keep the whole row (preview included) in view.
   useEffect(() => {
     if (!open) return;
     const t = setTimeout(() => ref.current?.scrollIntoView({ block: "nearest" }), reducedMotion() ? 0 : EXPAND_MS + 20);
     return () => clearTimeout(t);
-  }, [open]);
+  }, [open, rowHeight]);
 
   const title = image
     ? imageLabel(image)
@@ -124,9 +226,10 @@ export const ItemRow = memo(function ItemRow({
       role="option"
       aria-selected={selected}
       aria-label={image ? imageLabel(image) : undefined}
+      aria-expanded={open}
       data-index={index}
       className={["row", selected && "selected", image && "row-image", open && "expanded"].filter(Boolean).join(" ")}
-      style={open && preview ? { height: preview.rowHeight } : undefined}
+      style={rowHeight !== undefined ? { height: rowHeight } : undefined}
       onMouseMove={() => onHover(index)}
       onClick={(e) => onActivate(item, e.shiftKey)}
       title={title}
@@ -138,12 +241,19 @@ export const ItemRow = memo(function ItemRow({
               <PinIcon />
             </span>
           )}
-          {image ? <ImageBody image={image} /> : <TextBody item={item} query={query} />}
+          {image ? (
+            <ImageBody image={image} />
+          ) : open ? (
+            <TextSummary item={item} />
+          ) : (
+            <TextBody item={item} query={query} />
+          )}
           <span className="meta">{relativeTime(item.lastUsedAt, now)}</span>
           <span className="ordinal" aria-hidden>
             {ordinal ?? ""}
           </span>
         </div>
+        {open && !image && <ExpandedText item={item} query={query} onHeight={setTextHeight} />}
         {open && image && preview && (
           <div className="row-preview" aria-hidden style={{ width: preview.box.width, height: preview.box.height }}>
             <img src={image.thumbUrl} alt="" decoding="async" draggable={false} />

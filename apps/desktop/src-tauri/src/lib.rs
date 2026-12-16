@@ -127,6 +127,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_items,
+            commands::get_item_text,
             commands::take_notice,
             commands::paste_item,
             commands::paste_held,
