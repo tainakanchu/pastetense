@@ -4,13 +4,18 @@ use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use ::windows::core::w;
-use ::windows::Win32::Foundation::{HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use ::windows::Win32::Foundation::{
+    GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use ::windows::Win32::System::DataExchange::{
-    CloseClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-    OpenClipboard, RegisterClipboardFormatW,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use ::windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use ::windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+use ::windows::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
 use ::windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
@@ -20,9 +25,10 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
     PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
     WNDCLASSW, WTS_SESSION_LOCK,
 };
+use zeroize::Zeroizing;
 
 use super::markers::{classify_windows, HistoryFlag, Marker};
-use super::SessionCallback;
+use super::{SessionCallback, Snapshot, Snapshotted};
 use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
@@ -118,6 +124,115 @@ pub fn write_concealed(text: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Clipboard format id (standard or registered; registered ids are stable for the session).
+pub type FlavorId = u32;
+
+/// Opens the clipboard, retrying briefly while another process holds it.
+fn open_clipboard() -> bool {
+    for _ in 0..5 {
+        // SAFETY: no owner window; closed by the caller.
+        if unsafe { OpenClipboard(None) }.is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
+}
+
+/// Copies the bytes of every memory-backed format (see `restore::windows_restorable`),
+/// exclusion markers included, so they are kept on restore.
+pub fn snapshot(limit: usize) -> Result<Snapshotted, String> {
+    if !open_clipboard() {
+        return Err("クリップボードを開けません".into());
+    }
+    let result = (|| {
+        let mut present = Vec::new();
+        let mut format = 0;
+        loop {
+            // SAFETY: the clipboard is open.
+            format = unsafe { EnumClipboardFormats(format) };
+            if format == 0 {
+                break;
+            }
+            present.push(format);
+        }
+        let mut flavors = Vec::new();
+        let mut total = 0usize;
+        for &format in &present {
+            if !crate::restore::windows_restorable(format, &present) {
+                continue;
+            }
+            // SAFETY: the clipboard is open; the handle stays owned by the clipboard.
+            let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+                continue;
+            };
+            let hglobal = HGLOBAL(handle.0);
+            // SAFETY: memory-backed formats only (see above).
+            let size = unsafe { GlobalSize(hglobal) };
+            if size == 0 {
+                continue;
+            }
+            total = total.saturating_add(size);
+            if total > limit {
+                return Ok(Snapshotted::TooLarge);
+            }
+            // SAFETY: as above; unlocked right after copying.
+            let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+            if ptr.is_null() {
+                continue;
+            }
+            // SAFETY: the locked block is `size` bytes.
+            let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec());
+            let _ = unsafe { GlobalUnlock(hglobal) };
+            flavors.push((format, bytes));
+        }
+        Ok(if flavors.is_empty() {
+            Snapshotted::Empty
+        } else {
+            Snapshotted::Taken(Snapshot {
+                items: vec![flavors],
+            })
+        })
+    })();
+    // SAFETY: opened above.
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+/// Writes every format of a snapshot back (one clipboard transaction).
+pub fn restore(s: &Snapshot) -> Result<(), String> {
+    if !open_clipboard() {
+        return Err("クリップボードを開けません".into());
+    }
+    let result = (|| {
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+        for (format, bytes) in s.items.iter().flatten() {
+            // SAFETY: a fresh movable block of the right size, filled while locked;
+            // ownership passes to the system on success, else it is freed here.
+            unsafe {
+                let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+                    continue;
+                };
+                let ptr = GlobalLock(mem) as *mut u8;
+                if ptr.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                    continue;
+                }
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                let _ = GlobalUnlock(mem);
+                if SetClipboardData(*format, Some(HANDLE(mem.0))).is_err() {
+                    let _ = GlobalFree(Some(mem));
+                }
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: opened above.
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
 static SESSION_CALLBACK: OnceLock<SessionCallback> = OnceLock::new();
 
 /// A hidden top-level window on its own thread receives `WM_WTSSESSION_CHANGE`
@@ -201,16 +316,8 @@ fn read_dword_format(format: u32) -> Option<u32> {
 
 /// Opens the clipboard, hands `f` the bytes of `format` while locked, closes it.
 fn with_clipboard_data<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-    // The clipboard may be briefly held by another process; retry a few times.
-    let mut opened = false;
-    for _ in 0..5 {
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            opened = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    if !opened {
+    // The clipboard may be briefly held by another process.
+    if !open_clipboard() {
         return None;
     }
     let value = (|| {

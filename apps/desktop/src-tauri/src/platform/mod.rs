@@ -7,6 +7,8 @@
 //! - `has_image()`: cheap check (type list only) whether the clipboard may hold an image
 //! - `read_image()`: the clipboard image, preferably as the source's own PNG (no decode here)
 //! - `write_image(png)`: put an image on the clipboard
+//! - `snapshot(limit)` / `restore(snapshot)`: copy every item and type of the clipboard into memory
+//!   and write it back (restore after paste, see `crate::restore`); `FlavorId` names a type
 //! - `watch_lock_and_sleep(cb)`: call `cb` when the screen locks or the machine goes to sleep
 //! - `frontmost_app()` / `restore_app()`: remember and re-activate the app that had focus
 //! - `accessibility_trusted(prompt)`: whether we may send synthetic key events (always true off macOS,
@@ -20,6 +22,34 @@ pub type SessionCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 #[cfg(not(target_os = "macos"))]
 use crate::images::{self, ClipImage};
+
+use zeroize::Zeroizing;
+
+/// The whole clipboard, in memory only: per pasteboard item, each type with its
+/// bytes (wiped on drop). Deliberately not `Debug`: it is never logged.
+#[derive(Default)]
+pub struct Snapshot {
+    pub items: Vec<Vec<(FlavorId, Zeroizing<Vec<u8>>)>>,
+}
+
+pub enum Snapshotted {
+    Taken(Snapshot),
+    /// Nothing (readable) on the clipboard.
+    Empty,
+    /// Over the size limit: not kept.
+    TooLarge,
+}
+
+impl Snapshotted {
+    pub fn kind(&self) -> crate::restore::SnapshotKind {
+        use crate::restore::SnapshotKind;
+        match self {
+            Self::Taken(_) => SnapshotKind::Taken,
+            Self::Empty => SnapshotKind::Empty,
+            Self::TooLarge => SnapshotKind::TooLarge,
+        }
+    }
+}
 
 /// arboard's image support (Windows DIB, Linux). macOS uses AppKit directly.
 #[cfg(not(target_os = "macos"))]

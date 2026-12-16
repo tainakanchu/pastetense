@@ -112,6 +112,11 @@ export interface Settings {
   recordImages: boolean;
   /** The "allow pastetense" banner was closed (re-shown from Settings). */
   axHintDismissed: boolean;
+  /**
+   * After pasting from the panel, put back what was on the clipboard before
+   * (default false). Copy-only (Shift+Enter) never restores.
+   */
+  restoreClipboard: boolean;
 }
 
 /** Google Drive (app-private folder) is the default; the relay adds instant sync. */

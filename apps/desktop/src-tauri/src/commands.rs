@@ -1,10 +1,14 @@
 //! Commands invoked from the frontend (see `src/lib/api.ts`).
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, State};
+use std::sync::atomic::Ordering;
+
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::db::{self, Entry, Payload, Settings};
+use crate::platform::Snapshotted;
+use crate::restore::{self, Written};
 use crate::state::AppState;
 use crate::sync::{self, store as sync_store, SyncStatus};
 use crate::watcher::{now_ms, HISTORY_CHANGED};
@@ -78,9 +82,13 @@ pub async fn paste_item(
         }
         payload
     };
+    let snapshot = snapshot_for_restore(&state, mode);
+    let mut text_hash = None;
     match payload {
         Payload::Text(text) => {
-            state.mark_self_write(db::hash_text(&text));
+            let hash = db::hash_text(&text);
+            text_hash = Some(hash);
+            state.mark_self_write(hash);
             arboard::Clipboard::new()
                 .and_then(|mut cb| cb.set_text(text))
                 .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
@@ -99,7 +107,8 @@ pub async fn paste_item(
         }
     }
     let _ = app.emit(HISTORY_CHANGED, ());
-    finish_paste(app, mode).await
+    let restore = snapshot.map(|s| (s, written(text_hash)));
+    finish_paste(app, mode, restore).await
 }
 
 /// Paste the secret held for a hole (see `hold`). It is written with the
@@ -116,15 +125,92 @@ pub async fn paste_held(
         .held
         .secret(&hole_id, now_ms())
         .ok_or("保持期間が終わりました")?;
+    let snapshot = snapshot_for_restore(&state, mode);
     state.mark_concealed_self_write();
     platform::write_concealed(&secret)
         .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
     drop(secret);
-    finish_paste(app, mode).await
+    // Never compared by content (no counter means no held secrets anyway).
+    let restore = snapshot.map(|s| (s, written(None)));
+    finish_paste(app, mode, restore).await
 }
 
-/// Hide the panel, give focus back and (for `Paste`) send the paste keystroke.
-async fn finish_paste(app: AppHandle, mode: PasteMode) -> CmdResult<PasteResult> {
+/// With "restore the clipboard after pasting" on (and `Paste`), what is on the
+/// clipboard now, before the entry is written. A restore still waiting from a
+/// paste moments ago is taken over: its snapshot is what the user had.
+fn snapshot_for_restore(state: &AppState, mode: PasteMode) -> Option<Snapshotted> {
+    if !restore::should_snapshot(state.restore_clipboard.load(Ordering::Relaxed), mode) {
+        return None;
+    }
+    if let Some((snapshot, _)) = state.pending_restore.adopt() {
+        return Some(Snapshotted::Taken(snapshot));
+    }
+    match platform::snapshot(restore::MAX_SNAPSHOT_BYTES) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            eprintln!("pastetense: restore: snapshot failed: {e}");
+            None
+        }
+    }
+}
+
+/// Call right after writing the entry.
+fn written(text_hash: Option<i64>) -> Written {
+    Written {
+        count: platform::change_count(),
+        text_hash,
+    }
+}
+
+/// After `RESTORE_DELAY`, writes the snapshot back unless the clipboard changed
+/// meanwhile or a newer paste took the snapshot over.
+fn schedule_restore(app: AppHandle, snapshot: platform::Snapshot, written: Written) {
+    let id = app
+        .state::<AppState>()
+        .pending_restore
+        .park((snapshot, written));
+    tauri::async_runtime::spawn_blocking(move || {
+        std::thread::sleep(restore::RESTORE_DELAY);
+        let state = app.state::<AppState>();
+        let Some((snapshot, written)) = state.pending_restore.claim(id) else {
+            return;
+        };
+        let current_text = || {
+            arboard::Clipboard::new()
+                .and_then(|mut cb| cb.get_text())
+                .ok()
+                .map(|t| db::hash_text(&zeroize::Zeroizing::new(t)))
+        };
+        if let Err(skip) = restore::still_ours(written, platform::change_count(), current_text) {
+            eprintln!("pastetense: restore: skipped ({skip:?})");
+            return;
+        }
+        state.clear_self_writes();
+        // No counter (Linux development): recognised by its text instead.
+        #[cfg(not(any(target_os = "macos", windows)))]
+        if let Some(text) = platform::snapshot_text(&snapshot) {
+            state.mark_self_write(db::hash_text(text));
+        }
+        if let Some(from) = written.count {
+            state.restore_guard.begin(from, std::time::Instant::now());
+        }
+        let result = platform::restore(&snapshot);
+        state.restore_guard.finish(platform::change_count());
+        drop(snapshot);
+        match result {
+            Ok(()) => eprintln!("pastetense: restore: done"),
+            Err(e) => eprintln!("pastetense: restore: failed: {e}"),
+        }
+    });
+}
+
+/// Hide the panel, give focus back and (for `Paste`) send the paste keystroke,
+/// then schedule the clipboard restore if one was prepared.
+async fn finish_paste(
+    app: AppHandle,
+    mode: PasteMode,
+    restore: Option<(Snapshotted, Written)>,
+) -> CmdResult<PasteResult> {
     // The keystroke is sent even when the trust check says no: on macOS 27.3+
     // a permission scoped to chosen apps ("System & App Protection Override")
     // may still let it through while AXIsProcessTrusted() reports false. If
@@ -138,6 +224,17 @@ async fn finish_paste(app: AppHandle, mode: PasteMode) -> CmdResult<PasteResult>
     .await
     .map_err(err)?;
     eprintln!("pastetense: paste: mode={mode:?} trusted={trusted} keystroke={pasted:?}");
+
+    if let Some((snapshot, written)) = restore {
+        match restore::plan(snapshot.kind(), matches!(pasted, Ok(true))) {
+            Ok(()) => {
+                if let Snapshotted::Taken(s) = snapshot {
+                    schedule_restore(app, s, written);
+                }
+            }
+            Err(skip) => eprintln!("pastetense: restore: skipped ({skip:?})"),
+        }
+    }
 
     let message = match &pasted {
         Err(e) => Some(format!("貼り付けに失敗しました（コピーのみ）: {e}")),

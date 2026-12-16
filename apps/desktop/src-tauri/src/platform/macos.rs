@@ -16,8 +16,10 @@ use objc2_foundation::{
     NSString,
 };
 
+use zeroize::Zeroizing;
+
 use super::markers::{classify_mac, Marker};
-use super::SessionCallback;
+use super::{SessionCallback, Snapshot, Snapshotted};
 use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
@@ -101,6 +103,68 @@ pub fn write_image(png: &[u8]) -> Result<(), String> {
             Ok(())
         } else {
             Err("画像を書き込めません".to_string())
+        }
+    })
+}
+
+/// Pasteboard type name (UTI or any custom string).
+pub type FlavorId = String;
+
+/// Copies every pasteboard item with every type and its data, so rich text,
+/// file URLs, images and "do not record" markers all come back on restore.
+/// Types whose data cannot be produced any more (e.g. the source app quit) are skipped.
+pub fn snapshot(limit: usize) -> Result<Snapshotted, String> {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        let Some(items) = pb.pasteboardItems() else {
+            return Ok(Snapshotted::Empty);
+        };
+        let mut out = Vec::new();
+        let mut total = 0usize;
+        for item in items.iter() {
+            let mut flavors = Vec::new();
+            for t in item.types().iter() {
+                let Some(data) = item.dataForType(&t) else {
+                    continue;
+                };
+                total = total.saturating_add(data.length());
+                if total > limit {
+                    return Ok(Snapshotted::TooLarge);
+                }
+                flavors.push((t.to_string(), Zeroizing::new(data.to_vec())));
+            }
+            if !flavors.is_empty() {
+                out.push(flavors);
+            }
+        }
+        Ok(if out.is_empty() {
+            Snapshotted::Empty
+        } else {
+            Snapshotted::Taken(Snapshot { items: out })
+        })
+    })
+}
+
+/// Writes a snapshot back as the same items with the same types.
+pub fn restore(s: &Snapshot) -> Result<(), String> {
+    autoreleasepool(|_| {
+        let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = s
+            .items
+            .iter()
+            .map(|flavors| {
+                let item = NSPasteboardItem::new();
+                for (t, bytes) in flavors {
+                    item.setData_forType(&NSData::with_bytes(bytes), &NSString::from_str(t));
+                }
+                ProtocolObject::from_retained(item)
+            })
+            .collect();
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        if pb.writeObjects(&NSArray::from_retained_slice(&writers)) {
+            Ok(())
+        } else {
+            Err("クリップボードを戻せません".to_string())
         }
     })
 }

@@ -9,6 +9,8 @@ use tauri::Wry;
 use crate::db::Settings;
 use crate::hold::{self, SecretHold};
 use crate::images::ImageStore;
+use crate::platform::Snapshot;
+use crate::restore::{Pending, RestoreGuard, Written};
 use crate::sync::{OnChange, SyncHandle};
 
 /// How long a self-written clipboard value is ignored by the watcher.
@@ -37,6 +39,12 @@ pub struct AppState {
     /// When we last wrote an image to the clipboard (its re-read pixels may
     /// differ, e.g. colour space, so it is matched by time, not content).
     image_self_write: Mutex<Option<Instant>>,
+    /// Put the previous clipboard back after pasting (see `restore`).
+    pub restore_clipboard: AtomicBool,
+    /// The restore waiting for its delay (snapshot in memory only).
+    pub pending_restore: Pending<(Snapshot, Written)>,
+    /// Lets the watcher skip the restore write.
+    pub restore_guard: RestoreGuard,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -66,6 +74,9 @@ impl AppState {
             record_images: AtomicBool::new(settings.record_images),
             images,
             image_self_write: Mutex::new(None),
+            restore_clipboard: AtomicBool::new(settings.restore_clipboard),
+            pending_restore: Pending::default(),
+            restore_guard: RestoreGuard::default(),
         }
     }
 
@@ -87,6 +98,13 @@ impl AppState {
         lock(&self.image_self_write)
             .take()
             .is_some_and(|at| at.elapsed() < SELF_WRITE_WINDOW)
+    }
+
+    /// After a restore our pasted entry is gone from the clipboard: an unused
+    /// self-write mark would otherwise swallow the user's next copy.
+    pub fn clear_self_writes(&self) {
+        *lock(&self.self_write) = None;
+        *lock(&self.image_self_write) = None;
     }
 
     pub fn is_paused(&self) -> bool {

@@ -143,6 +143,7 @@ let settings: Settings = {
   secretHoldSecs: HOLD_SECS,
   recordImages: true,
   axHintDismissed: false,
+  restoreClipboard: scenario === "settings-restore",
 };
 let fingerprint: string | null = "7f3a-c21e";
 // `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.

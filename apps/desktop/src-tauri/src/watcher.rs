@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -69,6 +69,10 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
                 continue;
             }
             last_count = count;
+            // Our own restore of the previous clipboard (any content, markers included).
+            if count.is_some_and(|c| state.restore_guard.is_own(c, Instant::now())) {
+                continue;
+            }
         }
         // While paused we still follow the counter so resuming doesn't capture stale
         // content. Paused copies are not holes either: nothing is recorded at all.

@@ -5,6 +5,7 @@ mod images;
 mod panel;
 mod placement;
 mod platform;
+mod restore;
 mod settings;
 mod state;
 mod sync;

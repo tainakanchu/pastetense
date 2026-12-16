@@ -4,7 +4,39 @@ pub fn change_count() -> Option<i64> {
     None
 }
 
-use super::{Marker, SessionCallback};
+use super::{Marker, SessionCallback, Snapshot, Snapshotted};
+use zeroize::Zeroizing;
+
+/// Only plain text is snapshotted here (development fallback).
+pub type FlavorId = &'static str;
+const TEXT: FlavorId = "text/plain;charset=utf-8";
+
+pub fn snapshot(limit: usize) -> Result<Snapshotted, String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    let Ok(text) = cb.get_text().map(Zeroizing::new) else {
+        return Ok(Snapshotted::Empty);
+    };
+    if text.len() > limit {
+        return Ok(Snapshotted::TooLarge);
+    }
+    let bytes = Zeroizing::new(text.as_bytes().to_vec());
+    Ok(Snapshotted::Taken(Snapshot {
+        items: vec![vec![(TEXT, bytes)]],
+    }))
+}
+
+/// The text of a snapshot (to mark the restore as our own write: no counter here).
+pub fn snapshot_text(s: &Snapshot) -> Option<&str> {
+    let (_, bytes) = s.items.first()?.iter().find(|(t, _)| *t == TEXT)?;
+    std::str::from_utf8(bytes).ok()
+}
+
+pub fn restore(s: &Snapshot) -> Result<(), String> {
+    let text = snapshot_text(s).ok_or("no text")?;
+    arboard::Clipboard::new()
+        .and_then(|mut cb| cb.set_text(text))
+        .map_err(|e| e.to_string())
+}
 
 /// No marker conventions here: nothing is ever concealed, so nothing is held.
 pub fn clipboard_marker() -> Marker {

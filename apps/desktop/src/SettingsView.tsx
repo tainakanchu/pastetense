@@ -153,6 +153,21 @@ export function SettingsView({ onBack, onCleared }: Props) {
                 onChange={(e) => void save({ ...settings, recordImages: e.target.checked })}
               />
             </label>
+            <label className="field toggle">
+              <span>
+                貼り付け後にクリップボードを元に戻す
+                <span className="field-hint">
+                  履歴から貼り付けても、直前にコピーしていた内容を残します。遅いアプリでは戻した内容が貼られることがあります。
+                </span>
+              </span>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={settings.restoreClipboard}
+                onChange={(e) => void save({ ...settings, restoreClipboard: e.target.checked })}
+              />
+            </label>
           </section>
 
           <section className="group-block" aria-labelledby="hold-title">

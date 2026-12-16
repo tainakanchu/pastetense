@@ -84,6 +84,9 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     state
         .record_images
         .store(next.record_images, Ordering::Relaxed);
+    state
+        .restore_clipboard
+        .store(next.restore_clipboard, Ordering::Relaxed);
 
     {
         let conn = state.db();

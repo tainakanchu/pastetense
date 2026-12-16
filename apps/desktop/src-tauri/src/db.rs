@@ -138,6 +138,9 @@ pub struct Settings {
     /// (re-shown from Settings).
     #[serde(default)]
     pub ax_hint_dismissed: bool,
+    /// Put the previous clipboard back after pasting from the panel (off by default).
+    #[serde(default)]
+    pub restore_clipboard: bool,
 }
 
 impl Default for Settings {
@@ -153,6 +156,7 @@ impl Default for Settings {
             secret_hold_secs: crate::hold::DEFAULT_SECS,
             record_images: true,
             ax_hint_dismissed: false,
+            restore_clipboard: false,
         }
     }
 }
@@ -574,6 +578,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             }
             "record_images" => s.record_images = v == "1",
             "ax_hint_dismissed" => s.ax_hint_dismissed = v == "1",
+            "restore_clipboard" => s.restore_clipboard = v == "1",
             _ => {}
         }
     }
@@ -593,6 +598,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("secret_hold_secs", s.secret_hold_secs.to_string()),
         ("record_images", flag(s.record_images)),
         ("ax_hint_dismissed", flag(s.ax_hint_dismissed)),
+        ("restore_clipboard", flag(s.restore_clipboard)),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -747,6 +753,7 @@ mod tests {
             secret_hold_secs: 30,
             record_images: false,
             ax_hint_dismissed: true,
+            restore_clipboard: true,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
