@@ -64,6 +64,11 @@ pub fn write_image(png: &[u8]) -> Result<(), String> {
 
 pub fn watch_lock_and_sleep(_on_event: SessionCallback) {}
 
+/// No source app detection here (development fallback).
+pub fn source_app() -> Option<crate::apps::App> {
+    None
+}
+
 pub fn frontmost_app() -> Option<i64> {
     None
 }

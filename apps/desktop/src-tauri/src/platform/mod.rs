@@ -10,6 +10,7 @@
 //! - `snapshot(limit)` / `restore(snapshot)`: copy every item and type of the clipboard into memory
 //!   and write it back (restore after paste, see `crate::restore`); `FlavorId` names a type
 //! - `watch_lock_and_sleep(cb)`: call `cb` when the screen locks or the machine goes to sleep
+//! - `source_app()`: the app the current copy came from (bundle id / exe name; `None` if unknown or us)
 //! - `frontmost_app()` / `restore_app()`: remember and re-activate the app that had focus
 //! - `accessibility_trusted(prompt)`: whether we may send synthetic key events (always true off macOS,
 //!   so the permission banner never shows there)

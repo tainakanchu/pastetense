@@ -74,6 +74,7 @@ export const HOLE_REASON_LABEL: Record<HoleReason, string> = {
   concealed: "秘密",
   too_large: "大きすぎ",
   blank: "空白",
+  excluded: "除外アプリ",
 };
 
 const pad2 = (n: number) => String(n).padStart(2, "0");

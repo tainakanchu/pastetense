@@ -16,6 +16,7 @@ export const HOLE_ROW_HEIGHT: Record<HoleReason, number> = {
   concealed: 36,
   too_large: 64,
   blank: 16,
+  excluded: 36,
 };
 
 /** Same inset as the selected-row highlight, so a concealed hole is exactly "a row". */
@@ -79,7 +80,9 @@ function tornPath(id: string, x0: number, y0: number, x1: number, y1: number): s
 export function holeShape(reason: HoleReason, id: string, width: number): HoleShape {
   const height = HOLE_ROW_HEIGHT[reason];
   switch (reason) {
-    case "concealed": {
+    // An excluded app's copy is cut the same clean way as a concealed one.
+    case "concealed":
+    case "excluded": {
       const box = { x: ROW_INSET_X, y: ROW_INSET_Y, w: width - ROW_INSET_X * 2, h: height - ROW_INSET_Y * 2 };
       return { height, box, cut: roundedRect(box.x, box.y, box.w, box.h, ROW_RADIUS) };
     }

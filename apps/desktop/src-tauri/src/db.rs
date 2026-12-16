@@ -5,6 +5,7 @@ use std::path::Path;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::apps::App;
 use crate::atrest::{apply_key, HistoryKey};
 use crate::sync::SyncMode;
 
@@ -77,6 +78,9 @@ pub enum HoleReason {
     TooLarge,
     /// Whitespace-only text.
     Blank,
+    /// Copied in an app on the user's "do not record" list; never read.
+    /// The app itself is not stored with the hole.
+    Excluded,
 }
 
 impl HoleReason {
@@ -85,6 +89,7 @@ impl HoleReason {
             Self::Concealed => "concealed",
             Self::TooLarge => "too_large",
             Self::Blank => "blank",
+            Self::Excluded => "excluded",
         }
     }
 
@@ -93,6 +98,7 @@ impl HoleReason {
             "concealed" => Some(Self::Concealed),
             "too_large" => Some(Self::TooLarge),
             "blank" => Some(Self::Blank),
+            "excluded" => Some(Self::Excluded),
             _ => None,
         }
     }
@@ -142,6 +148,9 @@ pub struct Settings {
     /// Put the previous clipboard back after pasting from the panel (off by default).
     #[serde(default)]
     pub restore_clipboard: bool,
+    /// Apps whose copies are never read nor recorded (holes `excluded`).
+    #[serde(default)]
+    pub excluded_apps: Vec<App>,
 }
 
 impl Default for Settings {
@@ -158,6 +167,7 @@ impl Default for Settings {
             record_images: true,
             ax_hint_dismissed: false,
             restore_clipboard: false,
+            excluded_apps: Vec::new(),
         }
     }
 }
@@ -598,6 +608,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "record_images" => s.record_images = v == "1",
             "ax_hint_dismissed" => s.ax_hint_dismissed = v == "1",
             "restore_clipboard" => s.restore_clipboard = v == "1",
+            "excluded_apps" => s.excluded_apps = serde_json::from_str(&v).unwrap_or_default(),
             _ => {}
         }
     }
@@ -618,6 +629,10 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("record_images", flag(s.record_images)),
         ("ax_hint_dismissed", flag(s.ax_hint_dismissed)),
         ("restore_clipboard", flag(s.restore_clipboard)),
+        (
+            "excluded_apps",
+            serde_json::to_string(&s.excluded_apps).unwrap_or_else(|_| "[]".into()),
+        ),
     ];
     let mut stmt = conn.prepare(
         "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -795,9 +810,26 @@ mod tests {
             record_images: false,
             ax_hint_dismissed: true,
             restore_clipboard: true,
+            excluded_apps: vec![
+                App {
+                    id: "com.agilebits.onepassword7".into(),
+                    name: "1Password 7".into(),
+                },
+                App {
+                    id: "KeePass.exe".into(),
+                    name: "KeePass「パスワード」".into(),
+                },
+            ],
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
+        // Unreadable stored list: empty, not an error.
+        c.execute(
+            "UPDATE settings SET value = 'not json' WHERE key = 'excluded_apps'",
+            [],
+        )
+        .unwrap();
+        assert!(load_settings(&c).unwrap().excluded_apps.is_empty());
     }
 
     fn kinds(entries: &[Entry]) -> Vec<String> {
@@ -826,6 +858,7 @@ mod tests {
             HoleReason::Concealed,
             HoleReason::TooLarge,
             HoleReason::Blank,
+            HoleReason::Excluded,
         ]
         .into_iter()
         .enumerate()
@@ -846,7 +879,8 @@ mod tests {
             [
                 (10, "concealed".to_string()),
                 (11, "too_large".to_string()),
-                (12, "blank".to_string())
+                (12, "blank".to_string()),
+                (13, "excluded".to_string())
             ]
         );
     }

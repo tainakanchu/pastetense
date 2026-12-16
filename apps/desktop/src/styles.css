@@ -750,6 +750,59 @@ kbd.kbd-space { min-width: 22px; }
 .text-input.pass { width: 136px; }
 .fingerprint { font-family: var(--font-mono); font-size: 11px; color: var(--text-2); }
 
+/* Apps not to record. */
+.app-field { min-height: 44px; padding-right: 8px; }
+.app-label { display: flex; flex-direction: column; min-width: 0; }
+.app-name,
+.app-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-id { margin-top: 1px; color: var(--text-3); font-family: var(--font-mono); font-size: 11px; }
+.app-remove { flex: none; width: 26px; height: 26px; border-radius: 7px; }
+.app-empty { color: var(--text-3); }
+.link-button {
+  height: 28px;
+  margin-left: -7px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: default;
+}
+.link-button:hover { background: var(--kbd-bg); }
+.app-picks {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 190px;
+  margin: 0 -7px;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.app-pick {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 5px 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: default;
+}
+.app-pick:hover { background: var(--kbd-bg); }
+.app-pick:focus-visible { outline-offset: -2px; }
+.app-pick-add { flex: none; color: var(--accent); font-size: 12px; font-weight: 500; }
+.app-picks-empty { margin: 0; color: var(--text-3); font-size: 12px; }
+
 .segmented {
   flex: none;
   display: inline-flex;

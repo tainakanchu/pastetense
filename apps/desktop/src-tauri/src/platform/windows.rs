@@ -8,7 +8,7 @@ use ::windows::Win32::Foundation::{
     GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use ::windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
     GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
@@ -335,6 +335,130 @@ fn with_clipboard_data<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Op
     })();
     let _ = unsafe { CloseClipboard() };
     value
+}
+
+/// The app a copy came from: the clipboard owner window's process (the
+/// foreground window when there is no owner), as its executable file name and
+/// FileDescription. Never ourselves. Only called when the sequence number moved.
+pub fn source_app() -> Option<crate::apps::App> {
+    // SAFETY: plain queries; a null / stale HWND just fails.
+    let pid = unsafe {
+        let owner = GetClipboardOwner()
+            .ok()
+            .filter(|h| !h.0.is_null())
+            .unwrap_or_else(|| GetForegroundWindow());
+        if owner.0.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(owner, Some(&mut pid as *mut u32));
+        pid
+    };
+    if pid == 0 || pid == std::process::id() {
+        return None;
+    }
+    let path = process_image_path(pid)?;
+    let id = path
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|n| !n.is_empty())?
+        .to_string();
+    let name = file_description(&path).unwrap_or_else(|| id.clone());
+    Some(crate::apps::App { id, name })
+}
+
+/// Full path of a process's executable (limited query rights: works for
+/// elevated processes too, as long as they run in this session).
+fn process_image_path(pid: u32) -> Option<String> {
+    use ::windows::core::PWSTR;
+    use ::windows::Win32::Foundation::CloseHandle;
+    use ::windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is closed below; the buffer outlives the call.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let res = QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(process);
+        res.ok()?;
+        Some(String::from_utf16_lossy(buf.get(..len as usize)?))
+    }
+}
+
+/// FileDescription of an executable's version resource, cached per path
+/// (reading the resource is a file read; copies come from few apps).
+fn file_description(path: &str) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
+    let mut cache = crate::state::lock(&CACHE);
+    let map = cache.get_or_insert_with(HashMap::new);
+    if let Some(hit) = map.get(path) {
+        return hit.clone();
+    }
+    let found = read_file_description(path);
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(path.to_string(), found.clone());
+    found
+}
+
+fn read_file_description(path: &str) -> Option<String> {
+    use ::windows::core::PCWSTR;
+    use ::windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+    let file = wide(path);
+    // SAFETY: `buf` is sized as asked and outlives every pointer into it;
+    // lengths come from the API (bytes for the translation table, WCHARs for strings).
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR(file.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        GetFileVersionInfoW(PCWSTR(file.as_ptr()), None, size, buf.as_mut_ptr().cast()).ok()?;
+        let query = |sub: &str| -> Option<(*const u8, u32)> {
+            let sub = wide(sub);
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            let ok = VerQueryValueW(
+                buf.as_ptr().cast(),
+                PCWSTR(sub.as_ptr()),
+                &mut ptr,
+                &mut len,
+            );
+            (ok.as_bool() && !ptr.is_null() && len > 0).then_some((ptr as *const u8, len))
+        };
+        let mut langs: Vec<(u16, u16)> = Vec::new();
+        if let Some((ptr, len)) = query("\\VarFileInfo\\Translation") {
+            let pairs = std::slice::from_raw_parts(ptr as *const u16, (len / 2) as usize);
+            langs.extend(pairs.chunks_exact(2).map(|p| (p[0], p[1])));
+        }
+        langs.extend([(0x0409, 0x04b0), (0x0409, 0x04e4)]);
+        for (lang, cp) in langs {
+            let sub = format!("\\StringFileInfo\\{lang:04x}{cp:04x}\\FileDescription");
+            if let Some((ptr, len)) = query(&sub) {
+                let chars = std::slice::from_raw_parts(ptr as *const u16, len as usize);
+                let text = String::from_utf16_lossy(chars);
+                let text = text.trim_end_matches('\0').trim();
+                if !text.is_empty() {
+                    return Some(text.to_string());
+                }
+            }
+        }
+        None
+    }
 }
 
 /// Returns the foreground HWND as an integer (unless it belongs to our process).

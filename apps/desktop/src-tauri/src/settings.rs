@@ -6,6 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
+use crate::apps;
 use crate::db::{self, Settings};
 use crate::hold::{self, SecretHold};
 use crate::state::{lock, AppState};
@@ -48,6 +49,8 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     next.sync_relay_url = next.sync_relay_url.trim().to_string();
     next.max_items = next.max_items.clamp(MIN_ITEMS, MAX_ITEMS);
     next.secret_hold_secs = hold::clamp_secs(next.secret_hold_secs);
+    next.excluded_apps =
+        apps::normalize(std::mem::take(&mut next.excluded_apps), apps::WINDOWS_RULES);
 
     if next.hotkey != prev.hotkey {
         if next.hotkey.is_empty() {
@@ -87,6 +90,7 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     state
         .restore_clipboard
         .store(next.restore_clipboard, Ordering::Relaxed);
+    state.apps.set_excluded(next.excluded_apps.clone());
 
     {
         let conn = state.db();

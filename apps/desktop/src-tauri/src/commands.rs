@@ -299,6 +299,13 @@ pub async fn clear_unpinned(state: State<'_, AppState>) -> CmdResult<usize> {
     Ok(n)
 }
 
+/// Apps seen copying since launch, most recent first (memory only), for the
+/// "add an excluded app" picker.
+#[tauri::command]
+pub fn recent_source_apps(state: State<'_, AppState>) -> Vec<crate::apps::App> {
+    state.apps.recent()
+}
+
 #[tauri::command]
 pub async fn sync_status(state: State<'_, AppState>) -> CmdResult<SyncStatus> {
     Ok(state.sync.status())

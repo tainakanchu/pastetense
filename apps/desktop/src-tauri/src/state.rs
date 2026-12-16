@@ -6,6 +6,7 @@ use rusqlite::Connection;
 use tauri::menu::MenuItem;
 use tauri::Wry;
 
+use crate::apps::AppFilter;
 use crate::db::Settings;
 use crate::hold::{self, SecretHold};
 use crate::images::ImageStore;
@@ -45,6 +46,8 @@ pub struct AppState {
     pub pending_restore: Pending<(Snapshot, Written)>,
     /// Lets the watcher skip the restore write.
     pub restore_guard: RestoreGuard,
+    /// Excluded apps, and the apps seen copying this session (memory only).
+    pub apps: AppFilter,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,6 +80,7 @@ impl AppState {
             restore_clipboard: AtomicBool::new(settings.restore_clipboard),
             pending_restore: Pending::default(),
             restore_guard: RestoreGuard::default(),
+            apps: AppFilter::new(settings.excluded_apps.clone()),
         }
     }
 
@@ -105,6 +109,18 @@ impl AppState {
     pub fn clear_self_writes(&self) {
         *lock(&self.self_write) = None;
         *lock(&self.image_self_write) = None;
+    }
+
+    /// Any of our own clipboard writes is recent (not consumed yet).
+    pub fn has_recent_self_write(&self) -> bool {
+        let recent =
+            |at: Option<Instant>, window: Duration| at.is_some_and(|t| t.elapsed() < window);
+        recent(lock(&self.self_write).map(|(_, at)| at), SELF_WRITE_WINDOW)
+            || recent(*lock(&self.image_self_write), SELF_WRITE_WINDOW)
+            || recent(
+                *lock(&self.concealed_self_write),
+                CONCEALED_SELF_WRITE_WINDOW,
+            )
     }
 
     pub fn is_paused(&self) -> bool {

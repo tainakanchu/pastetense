@@ -10,6 +10,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use rusqlite::Connection;
 use zeroize::Zeroizing;
 
+use crate::apps::{App, AppFilter};
 use crate::db::{self, Hole, HoleReason, NewImage, Saved};
 use crate::hold::{Held, SecretHold};
 use crate::images::{self, ImageStore};
@@ -40,17 +41,13 @@ pub fn spawn(app: AppHandle) {
 }
 
 fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) {
-    let mut clipboard: Option<arboard::Clipboard> = None;
+    let mut clip = OsClip::default();
     let mut last_count = platform::change_count();
     // Only used when no change counter exists (Linux dev fallback). Seeded with the
     // current clipboard so startup does not capture it (same as with a counter).
     let mut last_hash: Option<i64> = None;
     if last_count.is_none() {
-        clipboard = arboard::Clipboard::new().ok();
-        last_hash = clipboard
-            .as_mut()
-            .and_then(|cb| cb.get_text().ok())
-            .map(|t| db::hash_text(&t));
+        last_hash = clip.read_text().map(|t| db::hash_text(&t));
     }
 
     loop {
@@ -81,87 +78,180 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
         }
 
         let max_items = state.max_items.load(Ordering::Relaxed);
-        let marker = platform::clipboard_marker();
-        if marker != Marker::None && state.is_concealed_self_write() {
-            // Our own paste of a held secret: not a new copy.
-            continue;
-        }
-        let hold_ttl = state.hold_ttl_ms().filter(|_| marker == Marker::Holdable);
-        let outcome = if let Some(ttl) = hold_ttl {
-            // Holdable concealed copy and the user opted in: read it into wiped
-            // memory only. It is never stored, logged or emitted.
-            if clipboard.is_none() {
-                clipboard = arboard::Clipboard::new().ok();
-            }
-            let secret = clipboard
-                .as_mut()
-                .and_then(|cb| cb.get_text().ok())
-                .map(Zeroizing::new);
-            let conn = state.db();
-            capture_concealed(
-                &conn,
-                &mut lock(&gate),
-                &state.held,
-                secret,
-                ttl,
-                max_items,
-                now_ms(),
-            )
-        } else if marker != Marker::None {
-            // Never read the content of a concealed copy (images included).
-            let conn = state.db();
-            ingest(
-                &conn,
-                &mut lock(&gate),
-                Observed::Concealed,
-                max_items,
-                now_ms(),
-            )
-        } else {
-            if clipboard.is_none() {
-                clipboard = arboard::Clipboard::new().ok();
-            }
-            let Some(cb) = clipboard.as_mut() else {
+        let own = OwnWrites {
+            any: state.has_recent_self_write(),
+            concealed: state.is_concealed_self_write(),
+        };
+        let seen = look(&mut clip, &state.apps, state.hold_ttl_ms().is_some(), own);
+        let outcome = match seen {
+            Look::Own => {
+                state.clear_self_writes();
                 continue;
-            };
-            // Non-text content (images, files) simply yields an error here.
-            let text = cb.get_text().ok();
-            // Text wins when both are present (Office cells, Finder files: the
-            // text is what people paste). Image-only, or only blank text: image.
-            let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
-            if !has_text && state.record_images.load(Ordering::Relaxed) && platform::has_image() {
-                if let Some(worker) = &images {
-                    let blank_hash = text.as_deref().map(db::hash_text);
-                    worker.offer(count, blank_hash);
+            }
+            Look::OwnConcealed => continue,
+            Look::Excluded => {
+                let conn = state.db();
+                ingest(
+                    &conn,
+                    &mut lock(&gate),
+                    Observed::Excluded,
+                    max_items,
+                    now_ms(),
+                )
+            }
+            Look::Hold(secret) => {
+                let ttl = state.hold_ttl_ms().unwrap_or(0);
+                let conn = state.db();
+                capture_concealed(
+                    &conn,
+                    &mut lock(&gate),
+                    &state.held,
+                    secret,
+                    ttl,
+                    max_items,
+                    now_ms(),
+                )
+            }
+            Look::Concealed => {
+                // Never read the content of a concealed copy (images included).
+                let conn = state.db();
+                ingest(
+                    &conn,
+                    &mut lock(&gate),
+                    Observed::Concealed,
+                    max_items,
+                    now_ms(),
+                )
+            }
+            Look::Plain => {
+                // Non-text content (images, files) simply yields `None` here.
+                let text = clip.read_text();
+                // Text wins when both are present (Office cells, Finder files: the
+                // text is what people paste). Image-only, or only blank text: image.
+                let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
+                if !has_text && state.record_images.load(Ordering::Relaxed) && platform::has_image()
+                {
+                    if let Some(worker) = &images {
+                        let blank_hash = text.as_deref().map(db::hash_text);
+                        worker.offer(count, blank_hash);
+                        continue;
+                    }
+                }
+                let Some(text) = text else {
+                    continue;
+                };
+                let hash = db::hash_text(&text);
+                if !has_counter {
+                    if last_hash == Some(hash) {
+                        continue;
+                    }
+                    last_hash = Some(hash);
+                }
+                if state.take_self_write(hash) {
                     continue;
                 }
+                let conn = state.db();
+                let r = ingest(
+                    &conn,
+                    &mut lock(&gate),
+                    Observed::Text { text: &text, hash },
+                    max_items,
+                    now_ms(),
+                );
+                drop(conn);
+                drop(text);
+                r
             }
-            let Some(text) = text else {
-                continue;
-            };
-            let hash = db::hash_text(&text);
-            if !has_counter {
-                if last_hash == Some(hash) {
-                    continue;
-                }
-                last_hash = Some(hash);
-            }
-            if state.take_self_write(hash) {
-                continue;
-            }
-            let conn = state.db();
-            let r = ingest(
-                &conn,
-                &mut lock(&gate),
-                Observed::Text { text: &text, hash },
-                max_items,
-                now_ms(),
-            );
-            drop(conn);
-            drop(text);
-            r
         };
         report(&app, &state, outcome.map_err(|e| e.to_string()));
+    }
+}
+
+/// The clipboard as the watcher reads it, one step at a time, so that each
+/// decision reads no more than it needs (tests use a fake).
+pub(crate) trait ClipSource {
+    /// The app the copy came from (cheap; no content).
+    fn source_app(&mut self) -> Option<App>;
+    /// "Do not record" markers (type list only; no content).
+    fn marker(&mut self) -> Marker;
+    /// The text content.
+    fn read_text(&mut self) -> Option<String>;
+}
+
+/// The real clipboard. arboard is opened lazily and kept.
+#[derive(Default)]
+struct OsClip {
+    clipboard: Option<arboard::Clipboard>,
+}
+
+impl ClipSource for OsClip {
+    fn source_app(&mut self) -> Option<App> {
+        platform::source_app()
+    }
+
+    fn marker(&mut self) -> Marker {
+        platform::clipboard_marker()
+    }
+
+    fn read_text(&mut self) -> Option<String> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        self.clipboard.as_mut()?.get_text().ok()
+    }
+}
+
+/// Recent writes of our own (paste from history, held secret, restore).
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct OwnWrites {
+    /// Any of our writes is recent (text, image or held secret).
+    pub any: bool,
+    /// A held secret was just written (marked, so not comparable by content).
+    pub concealed: bool,
+}
+
+/// What a clipboard change is, found by reading as little as possible.
+#[derive(Debug)]
+pub(crate) enum Look {
+    /// Copied in an excluded app: nothing about the content was read.
+    Excluded,
+    /// Most likely our own paste into an excluded app: skipped, nothing read.
+    Own,
+    /// Our own paste of a held secret.
+    OwnConcealed,
+    /// A plain password copy while secret hold is on: read into wiped memory only.
+    Hold(Option<Zeroizing<String>>),
+    /// Marked "do not record": never read.
+    Concealed,
+    /// A normal copy: the caller reads it.
+    Plain,
+}
+
+/// Classifies a clipboard change. The source app is noted for the "add an
+/// excluded app" picker (memory only). An excluded app wins over everything
+/// else, secret hold included: its copy is never read.
+pub(crate) fn look(
+    src: &mut impl ClipSource,
+    apps: &AppFilter,
+    hold: bool,
+    own: OwnWrites,
+) -> Look {
+    if let Some(app) = src.source_app() {
+        apps.note(&app);
+        if apps.is_excluded(&app) {
+            // macOS reports the frontmost app, which is the paste target when
+            // we write ourselves: do not turn our own paste into a hole.
+            return if own.any { Look::Own } else { Look::Excluded };
+        }
+    }
+    let marker = src.marker();
+    if marker != Marker::None && own.concealed {
+        return Look::OwnConcealed;
+    }
+    match marker {
+        Marker::Holdable if hold => Look::Hold(src.read_text().map(Zeroizing::new)),
+        Marker::None => Look::Plain,
+        _ => Look::Concealed,
     }
 }
 
@@ -358,6 +448,8 @@ pub(crate) fn store_image(
 pub(crate) enum Observed<'a> {
     /// The source app asked not to record this copy; the content is never read.
     Concealed,
+    /// Copied in an excluded app; the content is never read.
+    Excluded,
     Text {
         text: &'a str,
         hash: i64,
@@ -432,6 +524,7 @@ pub(crate) fn ingest(
 ) -> rusqlite::Result<Outcome> {
     let (reason, hash) = match observed {
         Observed::Concealed => (HoleReason::Concealed, None),
+        Observed::Excluded => (HoleReason::Excluded, None),
         Observed::Skipped(reason, hash) => (reason, hash),
         Observed::Text { text, hash } => match skip_reason(text) {
             Some(reason) => (reason, Some(hash)),
@@ -615,6 +708,149 @@ mod tests {
             Some(HoleReason::Blank),
             "ideographic space"
         );
+    }
+
+    // ------------------------------------------------------------ excluded apps
+
+    /// A clipboard that counts what was read.
+    struct FakeClip {
+        app: Option<App>,
+        marker: Marker,
+        text: Option<String>,
+        markers_read: usize,
+        texts_read: usize,
+    }
+
+    impl FakeClip {
+        fn new(app: Option<&str>, marker: Marker, text: &str) -> Self {
+            Self {
+                app: app.map(|id| App {
+                    id: id.into(),
+                    name: format!("{id} (name)"),
+                }),
+                marker,
+                text: Some(text.into()),
+                markers_read: 0,
+                texts_read: 0,
+            }
+        }
+    }
+
+    impl ClipSource for FakeClip {
+        fn source_app(&mut self) -> Option<App> {
+            self.app.clone()
+        }
+        fn marker(&mut self) -> Marker {
+            self.markers_read += 1;
+            self.marker
+        }
+        fn read_text(&mut self) -> Option<String> {
+            self.texts_read += 1;
+            self.text.clone()
+        }
+    }
+
+    fn filter(ids: &[&str]) -> AppFilter {
+        AppFilter::with_rules(
+            ids.iter()
+                .map(|id| App {
+                    id: (*id).into(),
+                    name: String::new(),
+                })
+                .collect(),
+            false,
+        )
+    }
+
+    const NOT_OWN: OwnWrites = OwnWrites {
+        any: false,
+        concealed: false,
+    };
+
+    #[test]
+    fn excluded_app_is_never_read_and_leaves_an_excluded_hole() {
+        let apps = filter(&["com.example.vault"]);
+        for marker in [Marker::None, Marker::Holdable, Marker::Skip] {
+            // Secret hold on: still excluded, nothing held.
+            let mut clip = FakeClip::new(Some("com.example.vault"), marker, SECRET);
+            assert!(matches!(
+                look(&mut clip, &apps, true, NOT_OWN),
+                Look::Excluded
+            ));
+            assert_eq!((clip.markers_read, clip.texts_read), (0, 0), "{marker:?}");
+        }
+        let c = db::open_in_memory().unwrap();
+        sync::store::set_emitting(&c, true).unwrap();
+        let mut g = HoleGate::default();
+        let Outcome::Hole(hole) = ingest(&c, &mut g, Observed::Excluded, 100, 1_000).unwrap()
+        else {
+            panic!("expected a hole");
+        };
+        assert_eq!(hole.reason, HoleReason::Excluded);
+        assert_eq!(hole.held_until, None);
+        // A burst of writes from the same copy is one hole.
+        assert_eq!(
+            ingest(&c, &mut g, Observed::Excluded, 100, 1_300).unwrap(),
+            Outcome::Ignored
+        );
+        assert_eq!(hole_reasons(&c), ["excluded"]);
+        let items: i64 = c
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))
+            .unwrap();
+        let ops: i64 = c
+            .query_row("SELECT COUNT(*) FROM sync_outbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((items, ops), (0, 0));
+        // The hole does not name the app either (time + reason only).
+        let payload = serde_json::to_string(&db::list_entries(&c, "", 10).unwrap()).unwrap();
+        assert!(!payload.contains("vault"), "{payload}");
+        // The app is remembered for the picker, in memory only.
+        assert_eq!(apps.recent()[0].id, "com.example.vault");
+    }
+
+    #[test]
+    fn other_apps_go_through_the_usual_checks() {
+        let apps = filter(&["com.example.vault"]);
+        let mut plain = FakeClip::new(Some("com.apple.TextEdit"), Marker::None, "hi");
+        assert!(matches!(
+            look(&mut plain, &apps, true, NOT_OWN),
+            Look::Plain
+        ));
+        assert_eq!(plain.texts_read, 0, "the caller reads plain copies");
+
+        let mut pw = FakeClip::new(Some("com.example.other"), Marker::Holdable, SECRET);
+        match look(&mut pw, &apps, true, NOT_OWN) {
+            Look::Hold(Some(s)) => assert_eq!(s.as_str(), SECRET),
+            other => panic!("{other:?}"),
+        }
+        let mut pw = FakeClip::new(Some("com.example.other"), Marker::Holdable, SECRET);
+        assert!(matches!(
+            look(&mut pw, &apps, false, NOT_OWN),
+            Look::Concealed
+        ));
+        assert_eq!(pw.texts_read, 0, "not held: never read");
+        let mut skip = FakeClip::new(None, Marker::Skip, SECRET);
+        assert!(matches!(
+            look(&mut skip, &apps, true, NOT_OWN),
+            Look::Concealed
+        ));
+        assert_eq!(skip.texts_read, 0);
+
+        // Our own paste into an excluded app (macOS reports the target as the source).
+        let own = OwnWrites {
+            any: true,
+            concealed: false,
+        };
+        let mut ours = FakeClip::new(Some("com.example.vault"), Marker::None, "pasted");
+        assert!(matches!(look(&mut ours, &apps, false, own), Look::Own));
+        assert_eq!((ours.markers_read, ours.texts_read), (0, 0));
+        // Unknown source app: never excluded.
+        let mut unknown = FakeClip::new(None, Marker::None, "x");
+        assert!(matches!(
+            look(&mut unknown, &apps, false, NOT_OWN),
+            Look::Plain
+        ));
+        assert_eq!(apps.recent().len(), 3, "TextEdit, other, vault");
     }
 
     const SECRET: &str = "pw-7Qx!correct-horse-battery-staple";

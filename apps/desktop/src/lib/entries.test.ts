@@ -141,6 +141,7 @@ describe("hole labels", () => {
     expect(holeLabel({ at, reason: "concealed" }, now)).toBe("14:32 · 記録しなかった（秘密）");
     expect(holeLabel({ at, reason: "too_large" }, now)).toBe("14:32 · 記録しなかった（大きすぎ）");
     expect(holeLabel({ at, reason: "blank" }, now)).toBe("14:32 · 記録しなかった（空白）");
+    expect(holeLabel({ at, reason: "excluded" }, now)).toBe("14:32 · 記録しなかった（除外アプリ）");
   });
 });
 
@@ -165,6 +166,10 @@ describe("hole shapes", () => {
     const s = holeShape("concealed", "h1", 428);
     expect(s.box).toEqual({ x: 6, y: 2, w: 416, h: 32 });
     expect(s.height).toBe(36);
+  });
+  it("cuts an excluded hole like a concealed one", () => {
+    const s = holeShape("excluded", "h1", 428);
+    expect(s).toEqual(holeShape("concealed", "h1", 428));
   });
   it("produces an svg data-url mask", () => {
     const s = holeShape("blank", "h1", 428);

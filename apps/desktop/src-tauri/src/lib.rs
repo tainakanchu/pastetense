@@ -1,3 +1,4 @@
+mod apps;
 mod atrest;
 mod commands;
 mod db;
@@ -143,6 +144,7 @@ pub fn run() {
             commands::request_accessibility,
             commands::check_update,
             commands::install_update,
+            commands::recent_source_apps,
             commands::sync_status,
             commands::sync_set_passphrase,
             commands::gdrive_login,

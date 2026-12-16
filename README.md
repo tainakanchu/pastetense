@@ -23,7 +23,7 @@ macOS と Windows の軽量クリップボード履歴
 - **Hotkey panel** at the cursor, paste straight into the app — `CmdOrCtrl+Shift+V`<br>ショートカットでカーソル付近に開き、元のアプリへそのまま貼り付け
 - **Search** as you type, Japanese partial match included<br>インクリメンタル検索（日本語の部分一致も可）
 - **Text and images**, pin what you reuse<br>テキストと画像を記録、よく使うものはピン留め
-- **Holes, not secrets** — copies marked "don't record" (password managers) leave only *when* and *why*<br>「記録しない」印のコピーは中身を残さず「いつ・なぜ」だけを穴として表示
+- **Holes, not secrets** — copies marked "don't record" (password managers), or made in apps you exclude, leave only *when* and *why*<br>「記録しない」印のコピーや除外したアプリでのコピーは中身を残さず「いつ・なぜ」だけを穴として表示
 - **Secret hold** (opt-in) — re-paste a password for a few minutes, memory only<br>秘密のコピーの一時保持（任意）。数分だけメモリ上に保持
 - **Encrypted at rest** — SQLCipher + OS keychain<br>履歴と画像は端末内でも暗号化（鍵は OS のキーチェーン）
 - **E2E-encrypted sync** via Google Drive and/or your own relay (experimental)<br>Google ドライブ / 自前リレーでエンドツーエンド暗号化の同期（実験的）

@@ -217,6 +217,27 @@ pub fn watch_lock_and_sleep(on_event: SessionCallback) {
     })
 }
 
+/// The app a copy came from: the frontmost application when the change
+/// counter moved (bundle identifier + localized name). Never ourselves.
+pub fn source_app() -> Option<crate::apps::App> {
+    autoreleasepool(|_| {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        if app.processIdentifier() as u32 == std::process::id() {
+            return None;
+        }
+        let name = app
+            .localizedName()
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let id = app
+            .bundleIdentifier()
+            .map(|b| b.to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| name.clone());
+        (!id.is_empty()).then_some(crate::apps::App { id, name })
+    })
+}
+
 /// Returns the pid of the frontmost application (unless it is us).
 pub fn frontmost_app() -> Option<i64> {
     autoreleasepool(|_| {

@@ -3,6 +3,7 @@ import { api, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
 import { isMac } from "./lib/format";
 import { HotkeyField } from "./HotkeyField";
+import { ExcludedAppsSection } from "./ExcludedAppsSection";
 import { SyncSection } from "./SyncSection";
 
 const HOLD_CHOICES: { secs: number; label: string }[] = [
@@ -219,6 +220,8 @@ export function SettingsView({ onBack, onCleared }: Props) {
               パスワード管理アプリは意図的に消去します。保持はメモリ上・この端末だけ。
             </p>
           </section>
+
+          <ExcludedAppsSection settings={settings} save={save} />
 
           <SyncSection settings={settings} save={save} />
 

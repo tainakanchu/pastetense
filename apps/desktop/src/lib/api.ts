@@ -26,6 +26,9 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  *  - "too_large": text larger than 1 MB, or an image over 8192 px on a side /
  *                 40 MB as RGBA.
  *  - "blank":     whitespace-only text.
+ *  - "excluded":  copied in an app on the `excludedApps` list. The clipboard
+ *                 is not read at all (secret hold never applies), and the hole
+ *                 does not name the app either.
  *
  * Event "hole-added" (payload: Hole) is emitted when a hole is recorded, so an
  * open panel can show it immediately. It does not need "history-changed" too.
@@ -81,7 +84,13 @@ export interface ImageInfo {
   thumbUrl: string;
 }
 
-export type HoleReason = "concealed" | "too_large" | "blank";
+export type HoleReason = "concealed" | "too_large" | "blank" | "excluded";
+
+/** An app copies come from: macOS bundle id / Windows exe name, and a display name. */
+export interface SourceApp {
+  id: string;
+  name: string;
+}
 
 /** A copy that was deliberately not recorded. Holds no content at all. */
 export interface Hole {
@@ -117,6 +126,12 @@ export interface Settings {
    * (default false). Copy-only (Shift+Enter) never restores.
    */
   restoreClipboard: boolean;
+  /**
+   * Copies from these apps are never read: each leaves an "excluded" hole.
+   * Ids match as written on macOS (bundle id), case-insensitively on Windows
+   * (exe name, ".exe" optional). Default empty.
+   */
+  excludedApps: SourceApp[];
 }
 
 /** Google Drive (app-private folder) is the default; the relay adds instant sync. */
@@ -189,6 +204,8 @@ export interface Backend {
   onHoleAdded(cb: (hole: Hole) => void): Promise<UnlistenFn>;
   /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
   suspendHotkey(suspend: boolean): Promise<void>;
+  /** Apps seen copying since launch, most recent first (memory only, max 15). */
+  recentSourceApps(): Promise<SourceApp[]>;
   syncStatus(): Promise<SyncStatus>;
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase(passphrase: string): Promise<string>;
@@ -221,6 +238,7 @@ const tauriBackend: Backend = {
   onPanelHidden: (cb) => listen("panel-hidden", () => cb()),
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
+  recentSourceApps: () => invoke<SourceApp[]>("recent_source_apps"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncSetPassphrase: (passphrase) => invoke<string>("sync_set_passphrase", { passphrase }),
   gdriveLogin: () => invoke<void>("gdrive_login"),
@@ -257,6 +275,7 @@ export const api = {
   checkUpdate: () => backend().then((b) => b.checkUpdate()),
   installUpdate: () => backend().then((b) => b.installUpdate()),
   suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),
+  recentSourceApps: () => backend().then((b) => b.recentSourceApps()),
   syncStatus: () => backend().then((b) => b.syncStatus()),
   /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
   syncSetPassphrase: (passphrase: string) => backend().then((b) => b.syncSetPassphrase(passphrase)),

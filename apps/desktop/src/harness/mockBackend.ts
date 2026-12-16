@@ -2,7 +2,17 @@
  * In-memory backend for the browser dev harness (never bundled into the Tauri
  * app: see `backend()` in lib/api.ts). Scenario comes from `?scenario=`.
  */
-import type { Backend, Entry, Hole, HoleReason, Item, PanelView, Settings, SyncStatus } from "../lib/api";
+import type {
+  Backend,
+  Entry,
+  Hole,
+  HoleReason,
+  Item,
+  PanelView,
+  Settings,
+  SourceApp,
+  SyncStatus,
+} from "../lib/api";
 import { sampleImage, type SampleName } from "./sampleImages";
 
 type Listener<T> = (payload: T) => void;
@@ -15,7 +25,7 @@ const params = new URLSearchParams(typeof location !== "undefined" ? location.se
 export const scenario = params.get("scenario") ?? "default";
 
 type Seed = [ago: number, text: string] | [ago: number, hole: HoleReason];
-const REASONS: HoleReason[] = ["concealed", "too_large", "blank"];
+const REASONS: HoleReason[] = ["concealed", "too_large", "blank", "excluded"];
 
 const PINNED: [number, string][] = [
   [9 * DAY, "〒150-0002 東京都渋谷区渋谷2-21-1 渋谷ヒカリエ 11F"],
@@ -156,6 +166,10 @@ function seed() {
     items.push(makeItem(LONG_JA, now - 40_000));
     items.push(makeImage("screenshot", now - 50_000));
   }
+  if (scenario === "excluded") {
+    // Copied in an excluded app (a terminal) a minute ago.
+    holes.push({ kind: "hole", id: `h${nextHoleId++}`, at: now - 70_000, reason: "excluded" });
+  }
   if (scenario === "plug") {
     // Copied from a password manager 48 s ago: 1:12 left of 2:00.
     const at = now - 48_000;
@@ -177,7 +191,23 @@ let settings: Settings = {
   recordImages: true,
   axHintDismissed: false,
   restoreClipboard: scenario === "settings-restore",
+  excludedApps:
+    scenario === "settings-excluded"
+      ? [
+          { id: "com.1password.1password", name: "1Password" },
+          { id: "com.apple.Terminal", name: "ターミナル" },
+        ]
+      : [],
 };
+
+/** Apps seen copying since launch (`?scenario=settings-excluded` picker). */
+const RECENT_APPS: SourceApp[] = [
+  { id: "com.apple.Safari", name: "Safari" },
+  { id: "com.apple.Terminal", name: "ターミナル" },
+  { id: "com.microsoft.VSCode", name: "Visual Studio Code" },
+  { id: "com.tinyspeck.slackmacgap", name: "Slack" },
+  { id: "com.1password.1password", name: "1Password" },
+];
 let fingerprint: string | null = "7f3a-c21e";
 // `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.
 const driveAvailable = scenario !== "settings-nodrive";
@@ -319,6 +349,7 @@ export const mockBackend: Backend = {
   onPanelHidden: (cb) => on(listeners.hidden, cb as Listener<void>),
   onHoleAdded: (cb) => on(listeners.hole, cb),
   suspendHotkey: () => delay(undefined),
+  recentSourceApps: () => delay(RECENT_APPS.map((a) => ({ ...a }))),
   syncStatus: () => delay(syncStatus()),
   syncSetPassphrase: (passphrase) => {
     let h = 0;
