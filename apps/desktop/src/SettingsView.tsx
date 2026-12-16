@@ -22,6 +22,10 @@ export function SettingsView({ onBack, onCleared }: Props) {
   const [hotkeyHint, setHotkeyHint] = useState<{ text: string; error: boolean } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [version, setVersion] = useState<string | null>(null);
+  useEffect(() => {
+    void api.appVersion().then(setVersion).catch(() => undefined);
+  }, []);
   const [busy, setBusy] = useState(false);
   // Two-step confirm: native confirm() dialogs would blur (and thus hide) the panel.
   const [confirmClear, setConfirmClear] = useState(false);
@@ -235,7 +239,13 @@ export function SettingsView({ onBack, onCleared }: Props) {
             <div className="field">
               <span>
                 アップデート
-                {update && <span className="field-hint">v{update.version} が利用可能です</span>}
+                {update ? (
+                  <span className="field-hint">
+                    {version ? `v${version} → ` : ""}v{update.version} が利用可能です
+                  </span>
+                ) : (
+                  version && <span className="field-hint">現在 v{version}</span>
+                )}
               </span>
               <span className="field-control">
                 {update ? (

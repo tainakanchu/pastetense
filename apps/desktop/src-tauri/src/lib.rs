@@ -126,6 +126,7 @@ pub fn run() {
             });
         })
         .invoke_handler(tauri::generate_handler![
+            commands::app_version,
             commands::list_items,
             commands::get_item_text,
             commands::take_notice,

@@ -51,6 +51,12 @@ pub struct UpdateInfo {
     notes: Option<String>,
 }
 
+/// The running app's version (from tauri.conf.json / package.json).
+#[tauri::command]
+pub fn app_version(app: tauri::AppHandle) -> String {
+    app.package_info().version.to_string()
+}
+
 #[tauri::command]
 pub async fn list_items(
     state: State<'_, AppState>,

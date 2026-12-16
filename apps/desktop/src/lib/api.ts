@@ -176,6 +176,7 @@ export interface Backend {
   accessibilityTrusted(prompt: boolean): Promise<boolean>;
   /** macOS: registers the app for key-event permission, hides the panel and opens Privacy & Security. */
   requestAccessibility(): Promise<boolean>;
+  appVersion(): Promise<string>;
   checkUpdate(): Promise<UpdateInfo | null>;
   installUpdate(): Promise<void>;
   /** Fired by Rust when history changed (new capture, settings prune, etc.). */
@@ -212,6 +213,7 @@ const tauriBackend: Backend = {
   hidePanel: () => invoke<void>("hide_panel"),
   accessibilityTrusted: (prompt) => invoke<boolean>("accessibility_trusted", { prompt }),
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
+  appVersion: () => invoke<string>("app_version"),
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
   installUpdate: () => invoke<void>("install_update"),
   onHistoryChanged: (cb) => listen("history-changed", () => cb()),
@@ -251,6 +253,7 @@ export const api = {
   hidePanel: () => backend().then((b) => b.hidePanel()),
   accessibilityTrusted: (prompt: boolean) => backend().then((b) => b.accessibilityTrusted(prompt)),
   requestAccessibility: () => backend().then((b) => b.requestAccessibility()),
+  appVersion: () => backend().then((b) => b.appVersion()),
   checkUpdate: () => backend().then((b) => b.checkUpdate()),
   installUpdate: () => backend().then((b) => b.installUpdate()),
   suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),

@@ -311,6 +311,7 @@ export const mockBackend: Backend = {
     if (!axTrusted) setTimeout(() => (axTrusted = true), 3000);
     return delay(axTrusted);
   },
+  appVersion: () => Promise.resolve("0.1.2"),
   checkUpdate: () => delay(null, 400),
   installUpdate: () => delay(undefined),
   onHistoryChanged: (cb) => on(listeners.history, cb as Listener<void>),

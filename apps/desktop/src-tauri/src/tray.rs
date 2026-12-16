@@ -8,6 +8,8 @@ use crate::state::{lock, AppState};
 use crate::{panel, settings};
 
 pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
+    let version = format!("pastetense v{}", app.package_info().version);
+    let about = MenuItem::with_id(app, "version", &version, false, None::<&str>)?;
     let open = MenuItem::with_id(app, "open", "開く", true, None::<&str>)?;
     let pause = MenuItem::with_id(
         app,
@@ -19,12 +21,13 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     let prefs = MenuItem::with_id(app, "settings", "設定…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &pause, &sep, &prefs, &quit])?;
+    let sep_top = PredefinedMenuItem::separator(app)?;
+    let menu = Menu::with_items(app, &[&about, &sep_top, &open, &pause, &sep, &prefs, &quit])?;
 
     *lock(&app.state::<AppState>().pause_menu_item) = Some(pause);
 
     let mut builder = TrayIconBuilder::with_id("main")
-        .tooltip("pastetense")
+        .tooltip(&version)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
