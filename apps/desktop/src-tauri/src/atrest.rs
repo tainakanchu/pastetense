@@ -17,7 +17,16 @@
 //!   the database and images are moved aside (never deleted), a new history
 //!   starts and the UI shows `KEY_RESET_NOTICE` once;
 //! - the keychain itself cannot be read: a history in memory for this run only,
-//!   nothing on disk is touched.
+//!   nothing on disk is touched;
+//! - the migration fails (I/O error, a file held by another program): the
+//!   plaintext database is kept and used as is for this run (with a notice),
+//!   and the migration is retried at the next start.
+//!
+//! Windows: a file cannot be renamed or deleted while any handle to it is
+//! open (SQLite's own handles do not allow it), and antivirus / the search
+//! indexer may briefly hold a file that was just closed. Every connection is
+//! closed before its files are touched, and renames / deletes go through
+//! `rename_file` / `remove_file`, which retry such transient failures.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -41,6 +50,10 @@ pub const DEV_KEY_FILE: &str = "history-key.dev-plaintext";
 pub const KEY_RESET_NOTICE: &str = "履歴の鍵が見つからないため、新しい履歴を始めました";
 pub const EPHEMERAL_NOTICE: &str =
     "キーチェーンから履歴の鍵を読み込めないため、今回の履歴は終了時に消えます";
+pub const NOT_ENCRYPTED_NOTICE: &str =
+    "履歴を暗号化できなかったため、今回は暗号化せずに使います。次回の起動時にもう一度試します";
+pub const UNOPENED_NOTICE: &str =
+    "履歴を開けなかったため、今回の履歴は終了時に消えます。次回の起動時にもう一度試します";
 
 const PLAIN_HEADER: &[u8; 16] = b"SQLite format 3\0";
 /// Encrypted copy being written during the migration.
@@ -226,7 +239,7 @@ pub fn open_history(dir: &Path, keys: &dyn KeyStore, now_ms: i64) -> Result<Open
         Ok(v) => v.and_then(|s| HistoryKey::from_hex(&s)),
         Err(e) => {
             eprintln!("pastetense: history key unavailable: {e}");
-            return ephemeral(dir);
+            return ephemeral(dir, EPHEMERAL_NOTICE);
         }
     };
     let state = file_state(&db).map_err(|e| e.to_string())?;
@@ -266,13 +279,16 @@ pub fn open_history(dir: &Path, keys: &dyn KeyStore, now_ms: i64) -> Result<Open
             let k = HistoryKey::generate()?;
             if let Err(e) = keys.save(&k.to_hex()) {
                 eprintln!("pastetense: cannot store the history key: {e}");
-                return ephemeral(dir);
+                return ephemeral(dir, EPHEMERAL_NOTICE);
             }
             k
         }
     };
     if migrated {
-        migrate_plaintext(&db, &key).map_err(|e| format!("encrypting the history: {e}"))?;
+        if let Err(e) = migrate_plaintext(&db, &key) {
+            eprintln!("pastetense: encrypting the history: {e}");
+            return keep_plaintext(dir, &db, key);
+        }
     }
     let conn = crate::db::open(&db, &key).map_err(|e| e.to_string())?;
     // A previous run without the keychain may have left images behind.
@@ -289,7 +305,7 @@ pub fn open_history(dir: &Path, keys: &dyn KeyStore, now_ms: i64) -> Result<Open
 
 /// The keychain failed: keep this run's history in memory and leave every
 /// file alone (a new key now would make the existing history unreadable).
-fn ephemeral(dir: &Path) -> Result<Opened, String> {
+fn ephemeral(dir: &Path, notice: &'static str) -> Result<Opened, String> {
     let images_dir = dir.join(SESSION_IMAGES_DIR);
     let _ = fs::remove_dir_all(&images_dir);
     Ok(Opened {
@@ -297,9 +313,43 @@ fn ephemeral(dir: &Path) -> Result<Opened, String> {
         key: HistoryKey::generate()?,
         images_dir,
         ephemeral: true,
-        notice: Some(EPHEMERAL_NOTICE),
+        notice: Some(notice),
         migrated: false,
     })
+}
+
+/// The migration failed: undo what it left behind and use the plaintext
+/// database as 0.1.0 did for this run; the next start tries again. The key is
+/// already stored, so images are still sealed. If even that fails, the files
+/// are left alone and this run's history stays in memory.
+fn keep_plaintext(dir: &Path, db: &Path, key: HistoryKey) -> Result<Opened, String> {
+    let opened =
+        recover_interrupted(db)
+            .map_err(|e| e.to_string())
+            .and_then(|()| match file_state(db) {
+                Ok(FileState::Plaintext) => {
+                    crate::db::open_unencrypted(db).map_err(|e| e.to_string())
+                }
+                Ok(state) => Err(format!("unexpected history file ({state:?})")),
+                Err(e) => Err(e.to_string()),
+            });
+    match opened {
+        Ok(conn) => {
+            let _ = fs::remove_dir_all(dir.join(SESSION_IMAGES_DIR));
+            Ok(Opened {
+                conn,
+                key,
+                images_dir: dir.join(IMAGES_DIR),
+                ephemeral: false,
+                notice: Some(NOT_ENCRYPTED_NOTICE),
+                migrated: false,
+            })
+        }
+        Err(e) => {
+            eprintln!("pastetense: opening the plaintext history: {e}");
+            ephemeral(dir, UNOPENED_NOTICE)
+        }
+    }
 }
 
 /// A database we cannot decrypt is renamed (with its WAL) and the images
@@ -310,13 +360,14 @@ fn move_aside(dir: &Path, db: &Path, now_ms: i64) -> std::io::Result<()> {
     for suffix in ["-wal", "-shm"] {
         let from = sibling(db, suffix);
         if from.exists() {
-            fs::rename(&from, sibling(&aside, suffix))?;
+            rename_file(&from, &sibling(&aside, suffix))?;
         }
     }
-    fs::rename(db, &aside)?;
+    rename_file(db, &aside)?;
     let images = dir.join(IMAGES_DIR);
     if images.exists() {
-        fs::rename(&images, dir.join(format!("{IMAGES_DIR}.{stamp}")))?;
+        let to = dir.join(format!("{IMAGES_DIR}.{stamp}"));
+        retry_locked(|| fs::rename(&images, &to))?;
     }
     eprintln!(
         "pastetense: unreadable history moved to {}",
@@ -335,7 +386,7 @@ fn move_aside(dir: &Path, db: &Path, now_ms: i64) -> std::io::Result<()> {
 fn recover_interrupted(db: &Path) -> std::io::Result<()> {
     let tmp = sibling(db, ENCRYPTING_SUFFIX);
     for p in [sibling(&tmp, "-journal"), tmp] {
-        match fs::remove_file(&p) {
+        match remove_file(&p) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -346,7 +397,7 @@ fn recover_interrupted(db: &Path) -> std::io::Result<()> {
         if db.exists() {
             wipe(&backup);
         } else {
-            fs::rename(&backup, db)?;
+            rename_file(&backup, db)?;
         }
         if let Some(dir) = db.parent() {
             sync_dir(dir);
@@ -359,13 +410,49 @@ fn recover_interrupted(db: &Path) -> std::io::Result<()> {
 /// export to `<db>.encrypting`, fsync and verify it, wipe the plaintext WAL,
 /// rename the plaintext to `<db>.plaintext-backup`, rename the copy over
 /// `<db>`, then overwrite and delete the backup.
+///
+/// Both connections are closed (and the close checked) before any file is
+/// renamed or deleted: on Windows an open SQLite handle blocks both.
 pub(crate) fn migrate_plaintext(db: &Path, key: &HistoryKey) -> rusqlite::Result<()> {
     let tmp = sibling(db, ENCRYPTING_SUFFIX);
-    let io = |e: std::io::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(e));
-    let objects = {
-        let plain = Connection::open(db)?;
-        // Keep the WAL file on close so it can be overwritten below instead of
-        // just being unlinked (its pages are plaintext).
+    let objects = export_encrypted(db, &tmp, key)?;
+    fail_point(1)?;
+    // Windows: FlushFileBuffers needs a handle with write access (a read-only
+    // handle fails with ERROR_ACCESS_DENIED).
+    retry_locked(|| OpenOptions::new().write(true).open(&tmp))
+        .and_then(|f| f.sync_all())
+        .map_err(io_err)?;
+    {
+        let check = Connection::open(&tmp)?;
+        let verified = verify_copy(&check, key, objects);
+        check.close().map_err(|(_, e)| e)?;
+        verified?;
+    }
+    fail_point(2)?;
+    // Everything is in the main file (checkpointed above).
+    wipe(&sibling(db, "-wal"));
+    wipe(&sibling(db, "-shm"));
+    let backup = sibling(db, PLAIN_BACKUP_SUFFIX);
+    let dir = db.parent().unwrap_or(Path::new("."));
+    rename_file(db, &backup).map_err(io_err)?;
+    sync_dir(dir);
+    fail_point(3)?;
+    rename_file(&tmp, db).map_err(io_err)?;
+    sync_dir(dir);
+    wipe(&backup);
+    sync_dir(dir);
+    Ok(())
+}
+
+/// Checkpoints the plaintext database and exports it to `tmp`, encrypted.
+/// Returns the number of schema objects (for `verify_copy`). The connection
+/// is closed on return, its WAL kept (but emptied into the main file) so that
+/// `wipe` can overwrite it.
+fn export_encrypted(db: &Path, tmp: &Path, key: &HistoryKey) -> rusqlite::Result<i64> {
+    let plain = Connection::open(db)?;
+    let exported = (|| {
+        // Keep the WAL file on close so it can be overwritten afterwards
+        // instead of just being unlinked (its pages are plaintext).
         persist_wal(&plain);
         let busy: i64 = plain.query_row("PRAGMA wal_checkpoint(FULL)", [], |r| r.get(0))?;
         if busy != 0 {
@@ -380,35 +467,47 @@ pub(crate) fn migrate_plaintext(db: &Path, key: &HistoryKey) -> rusqlite::Result
             "ATTACH DATABASE ?1 AS encrypted KEY ?2",
             rusqlite::params![tmp.to_string_lossy(), key.raw_key().as_str()],
         )?;
-        plain.query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))?;
-        plain.execute_batch(&format!(
-            "PRAGMA encrypted.user_version = {version}; DETACH DATABASE encrypted;"
-        ))?;
-        objects
-    };
-    File::open(&tmp).and_then(|f| f.sync_all()).map_err(io)?;
-    {
-        let check = Connection::open(&tmp)?;
-        apply_key(&check, key)?;
-        let ok: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        let n: i64 = check.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
-        if ok != "ok" || n != objects {
-            return Err(rusqlite::Error::ToSqlConversionFailure(
-                format!("encrypted copy failed verification ({ok}, {n}/{objects})").into(),
-            ));
-        }
+        let copied = plain
+            .query_row("SELECT sqlcipher_export('encrypted')", [], |_| Ok(()))
+            .and_then(|()| {
+                plain.execute_batch(&format!("PRAGMA encrypted.user_version = {version};"))
+            });
+        // Detach even after a failed export, so the copy's handle is released.
+        let detached = plain.execute_batch("DETACH DATABASE encrypted;");
+        copied.and(detached).map(|()| objects)
+    })();
+    // An unchecked drop could leave the files open (and locked on Windows).
+    plain.close().map_err(|(_, e)| e)?;
+    exported
+}
+
+fn verify_copy(check: &Connection, key: &HistoryKey, objects: i64) -> rusqlite::Result<()> {
+    apply_key(check, key)?;
+    let ok: String = check.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+    let n: i64 = check.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
+    if ok != "ok" || n != objects {
+        return Err(rusqlite::Error::ToSqlConversionFailure(
+            format!("encrypted copy failed verification ({ok}, {n}/{objects})").into(),
+        ));
     }
-    // Everything is in the main file (checkpointed above).
-    wipe(&sibling(db, "-wal"));
-    wipe(&sibling(db, "-shm"));
-    let backup = sibling(db, PLAIN_BACKUP_SUFFIX);
-    let dir = db.parent().unwrap_or(Path::new("."));
-    fs::rename(db, &backup).map_err(io)?;
-    sync_dir(dir);
-    fs::rename(&tmp, db).map_err(io)?;
-    sync_dir(dir);
-    wipe(&backup);
-    sync_dir(dir);
+    Ok(())
+}
+
+fn io_err(e: std::io::Error) -> rusqlite::Error {
+    rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `migrate_plaintext` fails at this step (0: never).
+    static FAIL_AT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+fn fail_point(_step: u8) -> rusqlite::Result<()> {
+    #[cfg(test)]
+    if FAIL_AT.with(|f| f.get()) == _step {
+        return Err(io_err(std::io::Error::other(format!("fail point {_step}"))));
+    }
     Ok(())
 }
 
@@ -429,7 +528,7 @@ fn persist_wal(conn: &Connection) {
 /// copy-on-write file systems and SSDs old blocks may survive the overwrite.
 pub fn wipe(path: &Path) {
     let overwrite = || -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).open(path)?;
+        let mut f = retry_locked(|| OpenOptions::new().write(true).open(path))?;
         let mut left = f.metadata()?.len();
         let zeros = [0u8; 64 * 1024];
         while left > 0 {
@@ -438,15 +537,80 @@ pub fn wipe(path: &Path) {
             left -= n as u64;
         }
         f.sync_all()
+        // `f` is closed here, before the file is removed.
     };
     match overwrite() {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => eprintln!("pastetense: overwrite {}: {e}", path.display()),
     }
-    if let Err(e) = fs::remove_file(path) {
-        eprintln!("pastetense: remove {}: {e}", path.display());
+    match remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!("pastetense: remove {}: {e}", path.display()),
     }
+}
+
+/// Runs `op` again while it fails with ERROR_ACCESS_DENIED or
+/// ERROR_SHARING_VIOLATION (Windows; about 1.3 s in all): antivirus or the
+/// search indexer may hold a file for a moment after it was written or
+/// closed. Elsewhere `op` runs once.
+pub(crate) fn retry_locked<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let mut delay = std::time::Duration::from_millis(10);
+        for _ in 0..7 {
+            match op() {
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    std::thread::sleep(delay);
+                    delay *= 2;
+                }
+                r => return r,
+            }
+        }
+    }
+    op()
+}
+
+/// Deletes a file (see `retry_locked`).
+pub(crate) fn remove_file(path: &Path) -> std::io::Result<()> {
+    retry_locked(|| fs::remove_file(path))
+}
+
+/// Renames a file, replacing `to` if it exists (see `retry_locked`). On
+/// Windows the rename is written through to disk before this returns
+/// (`sync_dir` cannot do that there).
+pub(crate) fn rename_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{
+            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        };
+        let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+        let (from, to) = (wide(from), wide(to));
+        retry_locked(|| {
+            // SAFETY: both are NUL-terminated UTF-16 strings that outlive the call.
+            unsafe {
+                MoveFileExW(
+                    PCWSTR(from.as_ptr()),
+                    PCWSTR(to.as_ptr()),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            }
+            .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+        })
+    }
+    #[cfg(not(windows))]
+    retry_locked(|| fs::rename(from, to))
 }
 
 /// Makes renames in `dir` durable (no-op where directories cannot be opened).
@@ -514,6 +678,19 @@ pub mod tests {
         c
     }
 
+    /// `plaintext_db` as a crash of 0.1.0 left it: the row only in the WAL.
+    /// (The files are copied while open and put back after a clean close:
+    /// leaking the connection instead would keep them locked on Windows.)
+    fn crashed_plaintext_db(path: &Path) {
+        let wal = sibling(path, "-wal");
+        let old = plaintext_db(path);
+        let (main, log) = (fs::read(path).unwrap(), fs::read(&wal).unwrap());
+        old.close().unwrap();
+        fs::write(path, main).unwrap();
+        fs::write(&wal, log).unwrap();
+        assert!(contains(&wal, "correct-horse"));
+    }
+
     fn contains(path: &Path, needle: &str) -> bool {
         let Ok(bytes) = fs::read(path) else {
             return false;
@@ -574,10 +751,7 @@ pub mod tests {
     fn plaintext_history_is_migrated_and_wiped() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join(DB_FILE);
-        let old = plaintext_db(&db);
-        // Simulate a crash of 0.1.0: the WAL is left with the row in it.
-        assert!(contains(&sibling(&db, "-wal"), "correct-horse"));
-        std::mem::forget(old);
+        crashed_plaintext_db(&db);
 
         let keys = FakeKeys::default();
         let o = open_history(dir.path(), &keys, 1).unwrap();
@@ -640,6 +814,48 @@ pub mod tests {
             assert!(o.notice.is_none(), "step {step}");
             drop(o);
             assert!(!tmp.exists() && !backup.exists(), "step {step}");
+            for name in names(dir.path()) {
+                assert!(
+                    !contains(&dir.path().join(&name), "correct-horse"),
+                    "step {step}: plaintext left in {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_migration_keeps_the_plaintext_history_and_retries() {
+        // 1. Export failed. 2. Copy unverified. 3. Plaintext already renamed away.
+        for step in 1..=3 {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join(DB_FILE);
+            crashed_plaintext_db(&db);
+            let keys = FakeKeys::default();
+            FAIL_AT.with(|f| f.set(step));
+            let o = open_history(dir.path(), &keys, 1);
+            FAIL_AT.with(|f| f.set(0));
+            let o = o.unwrap();
+            assert_eq!(o.notice, Some(NOT_ENCRYPTED_NOTICE), "step {step}");
+            assert!(!o.ephemeral && !o.migrated, "step {step}");
+            assert_eq!(o.images_dir, dir.path().join(IMAGES_DIR));
+            assert_eq!(texts(&o.conn), [SECRET], "step {step}");
+            crate::db::save(&o.conn, "added meanwhile", 9).unwrap();
+            drop(o);
+            assert_eq!(file_state(&db).unwrap(), FileState::Plaintext);
+            assert!(keys.value.borrow().is_some(), "key kept for the retry");
+            let files = names(dir.path());
+            assert!(
+                !files
+                    .iter()
+                    .any(|n| n.contains("encrypting") || n.contains("plaintext")),
+                "step {step}: {files:?}"
+            );
+
+            // Next start: migrated, nothing lost.
+            let o = open_history(dir.path(), &keys, 2).unwrap();
+            assert!(o.migrated && o.notice.is_none(), "step {step}");
+            assert_eq!(texts(&o.conn), ["added meanwhile", SECRET], "step {step}");
+            drop(o);
             for name in names(dir.path()) {
                 assert!(
                     !contains(&dir.path().join(&name), "correct-horse"),

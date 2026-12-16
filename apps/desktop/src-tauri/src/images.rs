@@ -328,7 +328,7 @@ impl ImageStore {
 
     fn remove(&self, key: &str) {
         for path in [self.full_path(key), self.thumb_path(key)] {
-            match std::fs::remove_file(&path) {
+            match crate::atrest::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => eprintln!("pastetense: remove {}: {e}", path.display()),
@@ -402,7 +402,7 @@ impl ImageStore {
                 continue;
             }
             if name.ends_with(ENC_SUFFIX) {
-                if std::fs::remove_file(entry.path()).is_err() {
+                if crate::atrest::remove_file(&entry.path()).is_err() {
                     continue;
                 }
             } else {
@@ -434,7 +434,9 @@ fn file_key(name: &str) -> Option<&str> {
 fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    // std's rename replaces a target another reader has open (POSIX semantics
+    // on Windows), which `atrest::rename_file` (MoveFileExW) would refuse.
+    crate::atrest::retry_locked(|| std::fs::rename(&tmp, path))
 }
 
 /// URL of a thumbnail for the webview (custom scheme, see `lib.rs`).

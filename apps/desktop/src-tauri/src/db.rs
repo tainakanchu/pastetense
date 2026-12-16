@@ -230,8 +230,9 @@ pub fn open_in_memory() -> rusqlite::Result<Connection> {
     open_memory()
 }
 
-/// Unencrypted file database, for tests that scan the files for content.
-#[cfg(test)]
+/// Unencrypted file database: a plaintext history whose encryption failed
+/// (kept as 0.1.0 used it until the next start retries, see `atrest`), and
+/// tests that scan the files for content.
 pub fn open_unencrypted(path: &Path) -> rusqlite::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
