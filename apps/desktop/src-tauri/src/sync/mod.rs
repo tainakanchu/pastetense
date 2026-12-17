@@ -117,6 +117,12 @@ pub struct TransportStatus {
     pub connected: bool,
     pub last_sync_at: Option<i64>,
     pub error: Option<String>,
+    /// Image (blob) failures, e.g. a blob that failed to decrypt. Kept apart
+    /// from `error` because every receive round resets `error`, which made
+    /// this message flash for one poll and vanish. Sticky until sync restarts;
+    /// shown through `error` by `status()` when there is no other error.
+    #[serde(skip)]
+    pub blob_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -259,6 +265,11 @@ impl SyncHandle {
 
     pub fn status(&self) -> SyncStatus {
         let mut s = lock(&self.status).clone();
+        for t in &mut s.transports {
+            if t.error.is_none() {
+                t.error.clone_from(&t.blob_error);
+            }
+        }
         let conn = lock(&self.db);
         if let Ok(n) = store::outbox_len(&conn) {
             s.pending = n;
@@ -737,7 +748,7 @@ impl Ctx {
             }
         };
         if let Err(e) = res {
-            self.update(t.name(), |s| s.error = Some(e));
+            self.update(t.name(), |s| s.blob_error = Some(e));
         }
     }
 }
