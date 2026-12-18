@@ -68,3 +68,32 @@ jobs:
       - name: cargo test
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked
+
+      # Liquid Glass app icon: compile the Icon Composer bundle with actool and
+      # keep the output for inspection. Trial step — does not fail CI yet.
+      - name: Compile Liquid Glass icon (actool)
+        if: runner.os == 'macOS'
+        id: icon
+        continue-on-error: true
+        run: |
+          out="$RUNNER_TEMP/icon-out"
+          mkdir -p "$out"
+          xcodebuild -version
+          xcrun actool apps/desktop/assets/icon/pastetense.icon \
+            --compile "$out" \
+            --app-icon pastetense \
+            --platform macosx \
+            --target-device mac \
+            --minimum-deployment-target 26.0 \
+            --output-partial-info-plist "$out/partial.plist" \
+            --output-format human-readable-text \
+            --notices --warnings --errors
+          ls -la "$out"
+          cat "$out/partial.plist" || true
+      - name: Upload compiled icon
+        if: runner.os == 'macOS' && always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: liquid-glass-icon
+          path: ${{ runner.temp }}/icon-out
+          if-no-files-found: warn

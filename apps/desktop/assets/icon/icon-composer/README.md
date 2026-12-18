@@ -1,6 +1,6 @@
 # Icon Composer layers (macOS 26 Liquid Glass)
 
-Flat layers for Icon Composer, bottom → top. The background is set in Icon Composer, not in these files.
+Flat layers, bottom → top. The background fill lives in `../pastetense.icon/icon.json`.
 
 | File | Content |
 |---|---|
@@ -8,4 +8,4 @@ Flat layers for Icon Composer, bottom → top. The background is set in Icon Com
 | `2-cut-floor.svg` | floor of the cut |
 | `3-strokes.svg` | history lines + rewind arrow |
 
-Save the result as `apps/desktop/assets/icon/pastetense.icon`.
+`../pastetense.icon` was written by hand (icon.json + these SVGs in `Assets/`). Open it in Icon Composer to fine-tune; CI compiles it with `actool` on macOS and uploads the result as the `liquid-glass-icon` artifact.
