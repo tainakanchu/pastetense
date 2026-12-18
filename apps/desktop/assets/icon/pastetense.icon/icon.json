@@ -1,72 +1,61 @@
 {
-  "fill" : {
-    "solid" : "srgb:0.94902,0.94118,0.92549,1.00000"
+  "fill": {
+    "solid": "srgb:0.94902,0.94118,0.92549,1.00000"
   },
-  "fill-specializations" : [
+  "fill-specializations": [
     {
-      "appearance" : "dark",
-      "value" : {
-        "solid" : "srgb:0.17255,0.17647,0.19216,1.00000"
+      "appearance": "dark",
+      "value": {
+        "solid": "srgb:0.17255,0.17647,0.19216,1.00000"
       }
     }
   ],
-  "groups" : [
+  "groups": [
     {
-      "layers" : [
+      "layers": [
         {
-          "fill-specializations" : [
+          "fill-specializations": [
             {
-              "appearance" : "dark",
-              "value" : {
-                "solid" : "srgb:0.93333,0.93333,0.91765,1.00000"
+              "appearance": "dark",
+              "value": {
+                "solid": "srgb:0.93333,0.93333,0.91765,1.00000"
               }
             }
           ],
-          "image-name" : "3-strokes.svg",
-          "name" : "3-strokes"
+          "image-name": "3-strokes.svg",
+          "name": "3-strokes"
         }
       ],
-      "name" : "strokes",
-      "shadow" : {
-        "kind" : "neutral",
-        "opacity" : 0.5
+      "name": "strokes",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.5
       },
-      "translucency" : {
-        "enabled" : true,
-        "value" : 0.3
+      "translucency": {
+        "enabled": true,
+        "value": 0.3
       }
     },
     {
-      "layers" : [
+      "layers": [
         {
-          "fill-specializations" : [
-            {
-              "appearance" : "dark",
-              "value" : {
-                "solid" : "srgb:0.07843,0.07843,0.08627,1.00000"
-              }
-            }
-          ],
-          "image-name" : "2-cut-floor.svg",
-          "name" : "2-cut-floor"
-        },
-        {
-          "image-name" : "1-cut-wall.svg",
-          "name" : "1-cut-wall"
+          "image-name": "1-cut-wall.png",
+          "name": "1-cut-wall"
         }
       ],
-      "name" : "cut",
-      "shadow" : {
-        "kind" : "layer-color",
-        "opacity" : 0.5
+      "name": "cut",
+      "shadow": {
+        "kind": "none",
+        "opacity": 0.5
       },
-      "translucency" : {
-        "enabled" : false,
-        "value" : 0.5
-      }
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      },
+      "specular": false
     }
   ],
-  "supported-platforms" : {
-    "squares" : "shared"
+  "supported-platforms": {
+    "squares": "shared"
   }
 }
