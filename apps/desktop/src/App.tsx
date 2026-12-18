@@ -3,7 +3,6 @@ import { api, events, type Entry, type Hole, type Item, type PanelView, type Pas
 import {
   clampSelection,
   entryKey,
-  isImageItem,
   isItem,
   isPlugged,
   isSelectable,
@@ -12,7 +11,7 @@ import {
   visibleEntries,
 } from "./lib/entries";
 import { isMac } from "./lib/format";
-import { expansionAfterSelect, isExpandToggle, toggleExpansion } from "./lib/expand";
+import { isExpandToggle, nextExpansion, type ExpandAction } from "./lib/expand";
 import { ItemRow } from "./ItemRow";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
@@ -30,8 +29,6 @@ const FLOOD_COOLDOWN_MS = 2000;
 const POP_MS = 180;
 /** Re-check Accessibility trust this often while the banner is up. */
 const AX_POLL_MS = 2000;
-/** An image row opens its preview once the selection rests this long. */
-const EXPAND_DELAY_MS = 250;
 
 const reducedMotion = () =>
   typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -58,10 +55,12 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const [panelOpen, setPanelOpen] = useState(true);
   /** The permission banner was closed by the user (persisted in settings). */
   const [axHintDismissed, setAxHintDismissed] = useState(true);
-  /** `entryKey` of the (selected) row shown expanded in place, if any. */
+  /**
+   * `entryKey` of the row shown expanded in place, if any. Only explicit
+   * actions change it (see `nextExpansion`): never hover or a resting selection.
+   */
   const [expanded, setExpanded] = useState<string | null>(null);
-  /** Pending "open the image preview once the selection rests" timer. */
-  const autoExpandRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const expand = useCallback((action: ExpandAction) => setExpanded((cur) => nextExpansion(cur, action)), []);
   const [now, setNow] = useState(() => Date.now());
   const [width, setWidth] = useState(0);
   const [fresh, setFresh] = useState<ReadonlySet<string>>(() => new Set());
@@ -128,8 +127,9 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   // Re-query when the search text changes.
   useEffect(() => {
     setSelected(0);
+    expand({ type: "query" });
     void refresh(query);
-  }, [query, refresh]);
+  }, [query, refresh, expand]);
 
   // Backend events.
   useEffect(() => {
@@ -244,25 +244,13 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     listRef.current?.querySelector<HTMLElement>(`[data-index="${selected}"]`)?.scrollIntoView({ block: "nearest" });
   }, [selected]);
 
-  // A selected image row opens its preview in place once the selection rests;
-  // any change of selection closes whatever was expanded at once, so arrowing
-  // through stays steady. Space / ⌘↓ toggle the selected row right away.
+  // Space / ⌘↓ toggle the selected row (items only); ↑ / ↓ collapse whatever
+  // is expanded. Nothing expands by itself, and hovering never collapses.
   const selectedEntry = visible[selected];
-  const selectedKey = selectedEntry ? entryKey(selectedEntry) : null;
-  const selectedIsImage = isImageItem(selectedEntry);
-  useEffect(() => {
-    setExpanded((cur) => expansionAfterSelect(cur, selectedKey));
-    if (!selectedIsImage || view !== "list") return;
-    const t = setTimeout(() => setExpanded(selectedKey), EXPAND_DELAY_MS);
-    autoExpandRef.current = t;
-    return () => clearTimeout(t);
-  }, [selectedKey, selectedIsImage, view]);
-
   const toggleExpanded = useCallback(() => {
-    if (autoExpandRef.current !== null) clearTimeout(autoExpandRef.current);
-    autoExpandRef.current = null;
-    setExpanded((cur) => toggleExpansion(cur, isItem(selectedEntry) ? entryKey(selectedEntry) : null));
-  }, [selectedEntry]);
+    expand({ type: "key", selected: isItem(selectedEntry) ? entryKey(selectedEntry) : null });
+  }, [selectedEntry, expand]);
+  const onToggle = useCallback((key: string) => expand({ type: "button", key }), [expand]);
 
   const paste = useCallback(async (entry: Entry | undefined, mode: PasteMode) => {
     if (!isSelectable(entry) || !entry) return;
@@ -304,9 +292,11 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         toggleExpanded();
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
+        expand({ type: "keyMove" });
         setSelected((s) => stepSelection(visible, s, 1));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
+        expand({ type: "keyMove" });
         setSelected((s) => stepSelection(visible, s, -1));
       } else if (e.key === "Enter") {
         e.preventDefault();
@@ -334,7 +324,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         setView("settings");
       }
     },
-    [visible, selected, view, paste, refresh, ordinals, toggleExpanded],
+    [visible, selected, view, paste, refresh, ordinals, toggleExpanded, expand],
   );
 
   useEffect(() => {
@@ -440,13 +430,14 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   index={i}
                   domId={`opt-${key}`}
                   selected={i === selected}
-                  expanded={key === expanded && i === selected}
+                  expanded={key === expanded}
                   listWidth={width}
                   ordinal={ordinals.get(i) ?? null}
                   query={query}
                   now={now}
                   onHover={onHover}
                   onActivate={onActivate}
+                  onToggle={onToggle}
                 />
               ) : (
                 <HoleRow

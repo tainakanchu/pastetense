@@ -1,6 +1,6 @@
 /*
- * Expanding the selected row in place (Space / ⌘↓ / Ctrl+↓): key rules,
- * expansion state and how a text is shown when expanded.
+ * Expanding a row in place (Space / ⌘↓ / Ctrl+↓, or the row's ▾ button): key
+ * rules, expansion state and how a text is shown when expanded.
  */
 
 /** The parts of a KeyboardEvent the rules look at. */
@@ -30,15 +30,76 @@ export function isExpandToggle(e: KeyLike, query: string, mac: boolean): boolean
   return (e.key === " " || e.key === "Spacebar") && bare && query === "";
 }
 
+/**
+ * Which row is expanded. Rows only ever change height on an explicit action
+ * (Space / ⌘↓ / Ctrl+↓ on the selected row, or a click on a row's ▾ button):
+ * hovering or the selection resting never expands, and the mouse moving over
+ * other rows never collapses (either would shift the list under the cursor).
+ */
+export type ExpandAction =
+  /** Space / ⌘↓ on the selected entry (`null`: nothing expandable selected). */
+  | { type: "key"; selected: string | null }
+  /** The row's ▾ / ▴ button. */
+  | { type: "button"; key: string }
+  /** The selection moved with ↑ / ↓. */
+  | { type: "keyMove" }
+  /** The selection followed the mouse. */
+  | { type: "hover" }
+  /** The search text changed (the list is replaced). */
+  | { type: "query" };
+
+export function nextExpansion(current: string | null, action: ExpandAction): string | null {
+  switch (action.type) {
+    case "key":
+      return toggleExpansion(current, action.selected);
+    case "button":
+      return current === action.key ? null : action.key;
+    case "keyMove":
+    case "query":
+      return null;
+    case "hover":
+      return current;
+  }
+}
+
 /** Toggle for the selected row (`null` when nothing is selected). */
 export function toggleExpansion(current: string | null, selected: string | null): string | null {
   if (selected === null) return null;
   return current === selected ? null : selected;
 }
 
-/** Moving the selection (or the selected entry changing) collapses the row. */
-export function expansionAfterSelect(current: string | null, selected: string | null): string | null {
-  return current !== null && current === selected ? current : null;
+/** Label of a row's expand button. */
+export function toggleLabel(expanded: boolean): string {
+  return expanded ? "折りたたむ" : "展開";
+}
+
+/** The parts of a mouse / keyboard event the row's expand button handles. */
+interface EventLike {
+  key?: string;
+  preventDefault(): void;
+  stopPropagation(): void;
+}
+
+/**
+ * Handlers of a row's ▾ / ▴ button. A click toggles that row and never reaches
+ * the row (whose click pastes); pressing the button keeps the focus in the
+ * search box; Enter / Space on the focused button stay with the button (the
+ * panel's own key handler would paste or toggle the selected row instead).
+ */
+export function toggleButtonHandlers(onToggle: () => void) {
+  return {
+    onClick(e: EventLike) {
+      e.stopPropagation();
+      onToggle();
+    },
+    onMouseDown(e: EventLike) {
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    onKeyDown(e: EventLike) {
+      if (e.key === "Enter" || e.key === " " || e.key === "Spacebar") e.stopPropagation();
+    },
+  };
 }
 
 /** Lines visible at once in an expanded text row (the rest scrolls). */

@@ -1,9 +1,9 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api, type Item } from "./lib/api";
-import { isImageItem, lineCount, urlParts } from "./lib/entries";
-import { expandedText, looksLikeCode } from "./lib/expand";
+import { entryKey, isImageItem, lineCount, urlParts } from "./lib/entries";
+import { expandedText, looksLikeCode, toggleButtonHandlers, toggleLabel } from "./lib/expand";
 import { formatBytes, imageLabel, previewLayout, relativeTime, thumbWidth, truncatePreview } from "./lib/format";
-import { PinIcon } from "./icons";
+import { ChevronDownIcon, PinIcon } from "./icons";
 
 interface Props {
   item: Item;
@@ -11,8 +11,8 @@ interface Props {
   domId: string;
   selected: boolean;
   /**
-   * Selected row shown expanded in place: images show a larger preview (after
-   * the selection rests, or at once with Space), texts their full text.
+   * Shown expanded in place (Space / ⌘↓ on the selected row, or its ▾ button):
+   * images show a larger preview, texts their full text.
    */
   expanded: boolean;
   /** Content width of the list, for sizing the preview. */
@@ -23,6 +23,8 @@ interface Props {
   now: number;
   onHover: (index: number) => void;
   onActivate: (item: Item, shift: boolean) => void;
+  /** The row's ▾ / ▴ button (with the row's `entryKey`); never pastes. */
+  onToggle: (key: string) => void;
 }
 
 /** Matches the `.row.expanded` height transition. */
@@ -178,6 +180,28 @@ function ImageBody({ image }: { image: NonNullable<Item["image"]> }) {
   );
 }
 
+/**
+ * ▾ / ▴ at the row end: shown on hover, on the selected row and while expanded.
+ * Its space is always reserved, so nothing moves when it appears. One tab stop
+ * (the selected row's); the keyboard otherwise uses Space / ⌘↓.
+ */
+function ExpandButton({ expanded, selected, onToggle }: { expanded: boolean; selected: boolean; onToggle: () => void }) {
+  const label = toggleLabel(expanded);
+  return (
+    <button
+      type="button"
+      className="row-toggle"
+      aria-expanded={expanded}
+      aria-label={label}
+      title={label}
+      tabIndex={selected ? 0 : -1}
+      {...toggleButtonHandlers(onToggle)}
+    >
+      <ChevronDownIcon />
+    </button>
+  );
+}
+
 export const ItemRow = memo(function ItemRow({
   item,
   index,
@@ -190,6 +214,7 @@ export const ItemRow = memo(function ItemRow({
   now,
   onHover,
   onActivate,
+  onToggle,
 }: Props) {
   const image = isImageItem(item) ? item.image : undefined;
   const open = expanded;
@@ -248,6 +273,7 @@ export const ItemRow = memo(function ItemRow({
           ) : (
             <TextBody item={item} query={query} />
           )}
+          <ExpandButton expanded={open} selected={selected} onToggle={() => onToggle(entryKey(item))} />
           <span className="meta">{relativeTime(item.lastUsedAt, now)}</span>
           <span className="ordinal" aria-hidden>
             {ordinal ?? ""}

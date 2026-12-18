@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   EXPANDED_MAX_CHARS,
   expandedText,
-  expansionAfterSelect,
   isExpandToggle,
   looksLikeCode,
+  nextExpansion,
+  toggleButtonHandlers,
   toggleExpansion,
   type KeyLike,
 } from "./expand";
@@ -57,11 +58,64 @@ describe("expansion state", () => {
     expect(toggleExpansion("i1", null)).toBe(null);
   });
 
-  it("collapses when the selection moves", () => {
-    expect(expansionAfterSelect("i1", "i1")).toBe("i1");
-    expect(expansionAfterSelect("i1", "i2")).toBe(null);
-    expect(expansionAfterSelect("i1", null)).toBe(null);
-    expect(expansionAfterSelect(null, "i2")).toBe(null);
+  it("collapses when the selection moves by keyboard or the query changes", () => {
+    expect(nextExpansion("i1", { type: "keyMove" })).toBe(null);
+    expect(nextExpansion("i1", { type: "query" })).toBe(null);
+    expect(nextExpansion(null, { type: "keyMove" })).toBe(null);
+  });
+
+  it("never expands without an explicit action", () => {
+    // Hovering (the selection following the mouse) neither expands nor collapses.
+    expect(nextExpansion(null, { type: "hover" })).toBe(null);
+    expect(nextExpansion("i1", { type: "hover" })).toBe("i1");
+    // Only Space / ⌘↓ (on an item) and the row button expand.
+    expect(nextExpansion(null, { type: "key", selected: "i2" })).toBe("i2");
+    expect(nextExpansion(null, { type: "key", selected: null })).toBe(null);
+    expect(nextExpansion(null, { type: "button", key: "i3" })).toBe("i3");
+  });
+
+  it("the row button toggles its own row, whichever is selected", () => {
+    expect(nextExpansion("i3", { type: "button", key: "i3" })).toBe(null);
+    expect(nextExpansion("i1", { type: "button", key: "i3" })).toBe("i3");
+    // Space on another (hovered) row moves the expansion there.
+    expect(nextExpansion("i3", { type: "key", selected: "i4" })).toBe("i4");
+  });
+});
+
+describe("row expand button", () => {
+  const event = (key?: string) => {
+    const e = { key, defaultPrevented: false, propagationStopped: false };
+    return Object.assign(e, {
+      preventDefault: () => void (e.defaultPrevented = true),
+      stopPropagation: () => void (e.propagationStopped = true),
+    });
+  };
+
+  it("toggles without the click reaching the row (which pastes)", () => {
+    let toggles = 0;
+    const h = toggleButtonHandlers(() => toggles++);
+    const click = event();
+    h.onClick(click);
+    expect(toggles).toBe(1);
+    expect(click.propagationStopped).toBe(true);
+    // Pressing it keeps the focus in the search box.
+    const down = event();
+    h.onMouseDown(down);
+    expect(down.defaultPrevented).toBe(true);
+    expect(toggles).toBe(1);
+  });
+
+  it("keeps Enter / Space on the focused button away from the panel's keys", () => {
+    const h = toggleButtonHandlers(() => {});
+    for (const k of ["Enter", " "]) {
+      const e = event(k);
+      h.onKeyDown(e);
+      expect(e.propagationStopped).toBe(true);
+      expect(e.defaultPrevented).toBe(false); // the button's own click still happens
+    }
+    const arrow = event("ArrowDown");
+    h.onKeyDown(arrow);
+    expect(arrow.propagationStopped).toBe(false);
   });
 });
 

@@ -80,3 +80,12 @@ export function ShieldIcon() {
     </svg>
   );
 }
+
+/** ▾ (rotated to ▴ by CSS while expanded). */
+export function ChevronDownIcon() {
+  return (
+    <svg {...base} width={12} height={12} viewBox="0 0 12 12" strokeWidth={1.6}>
+      <path d="M3 4.75 6 7.75 9 4.75" />
+    </svg>
+  );
+}

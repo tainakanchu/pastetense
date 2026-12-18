@@ -355,6 +355,37 @@ mark {
 .row.selected .meta,
 .row.selected .ordinal { color: var(--text-2); }
 
+/* ▾ / ▴ at the row end: expands the row on click (never pastes). Its width is
+   always reserved, so showing it (hover, selection, expanded) moves nothing. */
+.row-toggle {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin: 0 -4px 0 -2px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-3);
+  cursor: default;
+  opacity: 0;
+  visibility: hidden;
+}
+.row:hover .row-toggle,
+.row.selected .row-toggle,
+.row.expanded .row-toggle,
+.row-toggle:focus-visible {
+  opacity: 1;
+  visibility: visible;
+}
+.row-toggle:hover { background: var(--kbd-bg); color: var(--text); }
+.row-toggle:focus-visible { outline-offset: -2px; }
+.row-toggle svg { transition: transform 140ms ease-out; }
+.row-toggle[aria-expanded="true"] { color: var(--text-2); }
+.row-toggle[aria-expanded="true"] svg { transform: rotate(180deg); }
+
 /* ── Holes ──────────────────────────────────────────────────────────────── */
 
 .hole {
@@ -922,7 +953,7 @@ kbd.kbd-space { min-width: 22px; }
 .image-sep { margin: 0 5px; color: var(--text-3); }
 .row.selected .image-label { color: var(--text); }
 
-/* Inline preview of the selected image row: the row grows (list pushes down). */
+/* Inline preview of an expanded image row: the row grows (list pushes down). */
 .row-preview {
   flex: none;
   margin: 0 0 8px;
@@ -931,7 +962,7 @@ kbd.kbd-space { min-width: 22px; }
   box-shadow: 0 0 0 1px var(--hairline);
 }
 .panel:not(.flooding) .row.expanded {
-  /* Only growing animates; collapsing (selection moved on) is instant. */
+  /* Only growing animates; collapsing is instant. */
   transition: background-color 140ms cubic-bezier(0.4, 0, 1, 1), height 160ms ease-out;
 }
 

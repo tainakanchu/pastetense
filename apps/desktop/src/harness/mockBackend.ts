@@ -68,6 +68,7 @@ const SEEDS: Seed[] = [
 
 const isReason = (v: string): v is HoleReason => (REASONS as string[]).includes(v);
 
+let pastes = 0;
 let nextItemId = 1;
 let nextHoleId = 1;
 let items: Item[] = [];
@@ -293,6 +294,7 @@ export const mockBackend: Backend = {
     return delay(n);
   },
   pasteItem: (id, mode) => {
+    pastes++;
     const it = items.find((i) => i.id === id);
     if (it) it.lastUsedAt = Date.now();
     emitHistory();
@@ -385,6 +387,10 @@ export const mockBackend: Backend = {
 
 /** Test hooks for the harness / screenshots: `window.__pastetenseMock`. */
 export const mockControls = {
+  /** How many times an item was pasted / copied (checks that a click did not paste). */
+  get pastes() {
+    return pastes;
+  },
   addHole(reason: HoleReason = "concealed") {
     const hole: Hole = { kind: "hole", id: `h${nextHoleId++}`, at: Date.now(), reason };
     holes.push(hole);
