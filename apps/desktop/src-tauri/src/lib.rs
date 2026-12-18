@@ -150,6 +150,7 @@ pub fn run() {
             commands::gdrive_login,
             commands::gdrive_cancel_login,
             commands::gdrive_logout,
+            commands::gdrive_wipe,
         ])
         .build(tauri::generate_context!())
         .expect("error while building pastetense")

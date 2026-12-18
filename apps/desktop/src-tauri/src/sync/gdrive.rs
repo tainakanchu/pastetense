@@ -22,6 +22,10 @@
 //! image, created only if no file of that name exists (same image on two
 //! devices = one blob), downloaded on demand, deleted only by its uploader.
 //! Batch readers ignore them (no `v`/`s`/`e`).
+//!
+//! Wipe (`wipe`, "delete the sync data on Drive" in Settings): every file in
+//! `appDataFolder` is this app's, so it lists the whole folder (no query) and
+//! deletes everything, whatever the group or device.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -118,6 +122,8 @@ pub trait DriveApi: Send + 'static {
     fn changes(&self, page_token: &str) -> impl Future<Output = DResult<ChangePage>> + Send;
     /// Every (non-trashed) file whose appProperty `key` equals `value`.
     fn list(&self, key: &str, value: &str) -> impl Future<Output = DResult<Vec<FileMeta>>> + Send;
+    /// Every file in `appDataFolder` (all of them are this app's: any group, any device).
+    fn list_all(&self) -> impl Future<Output = DResult<Vec<FileMeta>>> + Send;
     fn download(&self, id: &str) -> impl Future<Output = DResult<Vec<u8>>> + Send;
     /// Returns the new file id.
     fn create(
@@ -373,6 +379,33 @@ struct Created {
 }
 
 impl<H: Http> GoogleDrive<H> {
+    /// Files in `appDataFolder` matching `q` (all of them for `None`), every page.
+    async fn list_query(&self, q: Option<&str>) -> DResult<Vec<FileMeta>> {
+        let mut out = Vec::new();
+        let mut page: Option<String> = None;
+        loop {
+            let mut query = vec![
+                ("spaces", "appDataFolder"),
+                ("pageSize", "1000"),
+                ("fields", "nextPageToken,files(id,name,appProperties)"),
+            ];
+            if let Some(q) = q {
+                query.push(("q", q));
+            }
+            if let Some(p) = &page {
+                query.push(("pageToken", p));
+            }
+            let url = url_with(&format!("{API}/files"), &query);
+            let r = self.call(|| Request::new(Method::Get, url.clone())).await?;
+            let l: FileListJson = parse(&r)?;
+            out.extend(l.files.into_iter().map(FileMeta::from));
+            match l.next_page_token {
+                Some(p) => page = Some(p),
+                None => return Ok(out),
+            }
+        }
+    }
+
     /// Resumable upload: start a session with the metadata, then PUT the body
     /// to the session URL Google returns (only ever on its upload endpoint).
     async fn create_resumable(&self, meta: Vec<u8>, body: Vec<u8>) -> DResult<String> {
@@ -450,27 +483,11 @@ impl<H: Http> DriveApi for GoogleDrive<H> {
             esc(key),
             esc(value)
         );
-        let mut out = Vec::new();
-        let mut page: Option<String> = None;
-        loop {
-            let mut query = vec![
-                ("spaces", "appDataFolder"),
-                ("q", q.as_str()),
-                ("pageSize", "1000"),
-                ("fields", "nextPageToken,files(id,name,appProperties)"),
-            ];
-            if let Some(p) = &page {
-                query.push(("pageToken", p));
-            }
-            let url = url_with(&format!("{API}/files"), &query);
-            let r = self.call(|| Request::new(Method::Get, url.clone())).await?;
-            let l: FileListJson = parse(&r)?;
-            out.extend(l.files.into_iter().map(FileMeta::from));
-            match l.next_page_token {
-                Some(p) => page = Some(p),
-                None => return Ok(out),
-            }
-        }
+        self.list_query(Some(&q)).await
+    }
+
+    async fn list_all(&self) -> DResult<Vec<FileMeta>> {
+        self.list_query(None).await
     }
 
     async fn download(&self, id: &str) -> DResult<Vec<u8>> {
@@ -525,6 +542,33 @@ impl<H: Http> DriveApi for GoogleDrive<H> {
             .await
             .map(|_| ())
     }
+}
+
+// ---------------------------------------------------------------- wipe
+
+/// Listing rounds of `wipe`: files another device creates meanwhile are caught
+/// by the next round (bounded, in case a device keeps uploading).
+const WIPE_ROUNDS: usize = 3;
+
+/// Delete every file in the app's `appDataFolder`: every group, every device
+/// (batches, bases, image blobs). Files already gone count as deleted by
+/// someone else. Returns how many files this call deleted.
+pub async fn wipe<A: DriveApi>(api: &A) -> Result<usize, String> {
+    let mut deleted = 0;
+    for _ in 0..WIPE_ROUNDS {
+        let files = api.list_all().await.map_err(DriveError::message)?;
+        if files.is_empty() {
+            break;
+        }
+        for f in files {
+            match api.delete(&f.id).await {
+                Ok(()) => deleted += 1,
+                Err(DriveError::NotFound) => {}
+                Err(e) => return Err(e.message()),
+            }
+        }
+    }
+    Ok(deleted)
 }
 
 // ---------------------------------------------------------------- transport
@@ -1084,6 +1128,10 @@ pub mod fake {
                 .collect())
         }
 
+        async fn list_all(&self) -> DResult<Vec<FileMeta>> {
+            Ok(self.st().files.values().map(|(m, _)| m.clone()).collect())
+        }
+
         async fn download(&self, id: &str) -> DResult<Vec<u8>> {
             let mut st = self.st();
             if let Some(pos) = st.vanish_on_download.iter().position(|v| v == id) {
@@ -1458,6 +1506,49 @@ mod tests {
         assert_eq!(e.message(), LOGIN_REQUIRED);
         assert!(auth.refresh_token().is_none());
         assert_eq!(*crate::state::lock(&persisted), [None]);
+    }
+
+    #[test]
+    fn wipe_lists_every_page_and_deletes_everything() {
+        let http = Scripted::new(&[
+            // Round 1: two pages of the whole appDataFolder (no query filter).
+            (
+                200,
+                r#"{"nextPageToken":"p2","files":[{"id":"a","name":"v1.g1.d1.1-1.bin"},{"id":"b","name":"v1.g2.blob.x","appProperties":{"t":"blob"}}]}"#,
+            ),
+            (200, r#"{"files":[{"id":"c","name":"stray"}]}"#),
+            (204, ""),
+            // Rate limited once: retried with backoff.
+            (429, "{}"),
+            (204, ""),
+            // Already gone (deleted by its device meanwhile): fine, not counted.
+            (404, "{}"),
+            // Round 2: a file created during round 1.
+            (200, r#"{"files":[{"id":"d","name":"v1.g1.d2.5-5.bin"}]}"#),
+            (204, ""),
+            // Round 3: empty.
+            (200, r#"{"files":[]}"#),
+        ]);
+        let g = google(&http, Arc::default());
+        let n = tauri::async_runtime::block_on(wipe(&g)).unwrap();
+        assert_eq!(n, 3);
+        let log = crate::state::lock(&http.log).clone();
+        let lists: Vec<_> = log.iter().filter(|(u, _)| u.contains("/files?")).collect();
+        assert_eq!(lists.len(), 4);
+        for (u, _) in &lists {
+            assert!(
+                u.contains("spaces=appDataFolder") && !u.contains("q="),
+                "{u}"
+            );
+        }
+        assert!(lists[1].0.contains("pageToken=p2"));
+        let deletes: Vec<_> = log
+            .iter()
+            .filter(|(u, _)| u.starts_with(&format!("{API}/files/")))
+            .map(|(u, _)| u.rsplit('/').next().unwrap().to_string())
+            .collect();
+        assert_eq!(deletes, ["a", "b", "b", "c", "d"]);
+        assert!(crate::state::lock(&http.replies).is_empty());
     }
 
     #[test]

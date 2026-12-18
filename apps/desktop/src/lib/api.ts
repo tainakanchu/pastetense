@@ -220,6 +220,12 @@ export interface Backend {
   gdriveCancelLogin(): Promise<void>;
   /** Forgets the token on this device and revokes it at Google. */
   gdriveLogout(): Promise<void>;
+  /**
+   * Deletes every pastetense file on Drive (all devices and groups; histories
+   * stay), then this device uploads its state again if sync stays on.
+   * Resolves to the number of files deleted.
+   */
+  gdriveWipe(): Promise<number>;
 }
 
 const tauriBackend: Backend = {
@@ -250,6 +256,7 @@ const tauriBackend: Backend = {
   gdriveLogin: () => invoke<void>("gdrive_login"),
   gdriveCancelLogin: () => invoke<void>("gdrive_cancel_login"),
   gdriveLogout: () => invoke<void>("gdrive_logout"),
+  gdriveWipe: () => invoke<number>("gdrive_wipe"),
 };
 
 export const inTauri: boolean = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -288,6 +295,7 @@ export const api = {
   gdriveLogin: () => backend().then((b) => b.gdriveLogin()),
   gdriveCancelLogin: () => backend().then((b) => b.gdriveCancelLogin()),
   gdriveLogout: () => backend().then((b) => b.gdriveLogout()),
+  gdriveWipe: () => backend().then((b) => b.gdriveWipe()),
 };
 
 export const events = {

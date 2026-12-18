@@ -340,6 +340,30 @@ impl SyncHandle {
         }
     }
 
+    /// Delete every pastetense file on Drive (all groups and devices: batches,
+    /// snapshots, image blobs), then reset this device's Drive bookkeeping and
+    /// restart sync for `cfg`, which uploads this device's state again if sync
+    /// stays on. Needs a Google sign-in. Returns how many files were deleted.
+    pub async fn wipe_drive(&self, cfg: &SyncConfig) -> Result<usize, String> {
+        // Running transports would re-upload while the files are being deleted.
+        self.stop();
+        let result = match self.drive_api() {
+            Ok(AnyDrive::Google(api)) => gdrive::wipe(&api).await,
+            #[cfg(test)]
+            Ok(AnyDrive::Fake(api)) => gdrive::wipe(&api).await,
+            Err(e) => Err(e),
+        };
+        if result.is_ok() {
+            let reset = store::reset_drive_state(&lock(&self.db), gdrive::NAME);
+            if let Err(e) = reset {
+                self.restart(cfg);
+                return Err(e.to_string());
+            }
+        }
+        self.restart(cfg);
+        result
+    }
+
     /// (Re)start sync for `cfg`. Cheap to call when nothing changed.
     pub fn restart(&self, cfg: &SyncConfig) {
         self.stop();
@@ -1468,5 +1492,84 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM sync_image_pending", [], |r| r.get(0))
             .unwrap();
         assert_eq!(pending, 0, "given up, not retried forever");
+    }
+
+    // ------------------------------------------------------------ Drive wipe
+
+    #[test]
+    fn wiping_drive_deletes_every_file_and_this_device_uploads_again() {
+        let drive = FakeDrive::default();
+        let master = [31u8; 32];
+        let cfg = images_cfg(true);
+        let a = Device::with_images(&master, &cfg, &drive);
+        let b = Device::with_images(&master, &cfg, &drive);
+        // Another group on the same Google account (another device, an old key).
+        let other = Device::new(&[32u8; 32], &drive_cfg(), &drive);
+        a.copy("from A");
+        let key = a.copy_image(&crate::images::tests::sample(30, 20, 5));
+        b.copy("from B");
+        other.copy("other group");
+        wait_until("A and B converged", || {
+            a.view().len() == 3 && b.view() == a.view() && b.image_view().len() == 1
+        });
+        for d in [&a, &b, &other] {
+            wait_until("pushed", || d.sync.status().pending == 0);
+        }
+        let device = |d: &Device| store::device_id(&lock(&d.db)).unwrap();
+        let before: Vec<_> = drive.files().into_iter().map(|(m, _)| m).collect();
+        for d in [&a, &b, &other] {
+            assert!(before.iter().any(|m| m.props["d"] == device(d)));
+        }
+        assert_eq!(blob_files(&drive).len(), 1);
+        // B and the other group's device stay quiet during the wipe.
+        b.sync.stop();
+        other.sync.stop();
+
+        let n = tauri::async_runtime::block_on(a.sync.wipe_drive(&cfg)).unwrap();
+        assert_eq!(n, before.len());
+        let left: Vec<String> = drive.files().into_iter().map(|(m, _)| m.id).collect();
+        assert!(
+            before.iter().all(|m| !left.contains(&m.id)),
+            "every earlier file is gone"
+        );
+        // A keeps syncing: it uploads its whole state again (a base file) and its image.
+        wait_until("A re-uploaded its state and its image", || {
+            let files = drive.files();
+            files
+                .iter()
+                .any(|(m, _)| m.props.get("d") == Some(&device(&a)) && m.props.contains_key("b"))
+                && blob_files(&drive).len() == 1
+        });
+        assert!(a.sync.status().transports[0].error.is_none());
+        assert_eq!(a.view().len(), 3, "history kept");
+
+        // A device joining now converges from what A uploaded, image included.
+        let d = Device::with_images(&master, &cfg, &drive);
+        wait_until("D converges", || {
+            d.view() == a.view() && d.image_view() == [(key.clone(), false)]
+        });
+
+        // B (still in the group) keeps syncing both ways.
+        b.sync.restart(&cfg);
+        b.copy("after the wipe, from B");
+        wait_until("A and D get B's copy", || {
+            a.view().len() == 4 && d.view().len() == 4
+        });
+        a.copy("after the wipe, from A");
+        wait_until("B gets A's copy", || {
+            b.view().len() == 5 && b.view() == a.view()
+        });
+        wait_until("D converges again", || d.view() == a.view());
+    }
+
+    #[test]
+    fn wiping_drive_needs_a_sign_in() {
+        let db: Db = Arc::new(Mutex::new(open_in_memory().unwrap()));
+        let sync = SyncHandle::new(db, Arc::new(|| {}));
+        let err = tauri::async_runtime::block_on(sync.wipe_drive(&drive_cfg())).unwrap_err();
+        assert!(
+            err == gdrive::LOGIN_REQUIRED || err.contains("Google Drive"),
+            "{err}"
+        );
     }
 }

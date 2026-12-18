@@ -383,6 +383,7 @@ export const mockBackend: Backend = {
     driveLoggedIn = false;
     return delay(undefined);
   },
+  gdriveWipe: () => (driveLoggedIn ? delay(37, 900) : Promise.reject("ログインが必要です")),
 };
 
 /** Test hooks for the harness / screenshots: `window.__pastetenseMock`. */

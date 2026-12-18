@@ -380,6 +380,18 @@ pub async fn gdrive_logout(state: State<'_, AppState>) -> CmdResult<()> {
     Ok(())
 }
 
+/// Delete every pastetense file on Google Drive (all devices and groups),
+/// then let this device upload its state again if sync stays on. The history
+/// on each device is untouched. Returns how many files were deleted.
+#[tauri::command]
+pub async fn gdrive_wipe(state: State<'_, AppState>) -> CmdResult<usize> {
+    let settings = db::load_settings(&state.db()).map_err(err)?;
+    state
+        .sync
+        .wipe_drive(&sync::SyncConfig::from_settings(&settings))
+        .await
+}
+
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
     db::load_settings(&state.db()).map_err(err)

@@ -136,6 +136,38 @@ pub fn set_group(conn: &Connection, group: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// After every file was deleted from Drive ("delete the sync data on Drive"):
+/// forget Drive's page token and the blobs this device uploaded, drop images
+/// still waiting for a blob (none will come), and, while sync is on, queue
+/// this device's whole state again (a snapshot, plus the blobs of its live
+/// images) so the next push re-creates it on Drive. Seen cursors are kept, so
+/// nothing is applied twice; the history itself is untouched. Returns the
+/// snapshot's outbox range.
+pub fn reset_drive_state(conn: &Connection, transport: &str) -> Result<Option<(u64, u64)>> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "DELETE FROM sync_meta WHERE key = ?1",
+        [format!("ckpt.{transport}")],
+    )?;
+    tx.execute_batch("DELETE FROM sync_blob_owned; DELETE FROM sync_image_pending;")?;
+    let requeue = is_emitting(&tx)? && group_id(&tx)?.is_some();
+    if requeue && is_emitting_images(&tx)? {
+        tx.execute(
+            "INSERT OR IGNORE INTO sync_blob_upload (uid)
+             SELECT s.uid FROM sync_items s
+             JOIN items i ON i.kind = 'image' AND i.image_key = s.uid
+             WHERE s.live = 1 AND i.bytes BETWEEN 1 AND ?1",
+            [SYNC_MAX_IMAGE_BYTES as i64],
+        )?;
+    }
+    tx.commit()?;
+    if requeue {
+        queue_snapshot_range(conn)
+    } else {
+        Ok(None)
+    }
+}
+
 /// Whether local changes are being recorded as ops.
 pub fn is_emitting(conn: &Connection) -> Result<bool> {
     Ok(meta(conn, "emit")?.as_deref() == Some("1"))
@@ -1205,5 +1237,60 @@ mod tests {
         // A new group starts clean.
         set_group(&c, "g-new").unwrap();
         assert!(pending_images(&c, 10, i64::MAX).unwrap().is_empty());
+    }
+
+    #[test]
+    fn drive_reset_requeues_this_devices_state() {
+        let c = image_conn();
+        set_group(&c, "g1").unwrap();
+        let other = "ffeeddccbbaa99887766554433221100";
+        save(&c, "text", 1).unwrap();
+        record_add(&c, "text", 1).unwrap();
+        save_img(&c, KEY, 1_000, 2);
+        record_add_image(&c, KEY, 2).unwrap();
+        blob_uploaded(&c, KEY, "blob-a", true).unwrap();
+        // An image from another device still waiting for its blob.
+        let remote = image_conn();
+        save_img(&remote, other, 500, 3);
+        record_add_image(&remote, other, 3).unwrap();
+        for op in drain(&remote) {
+            apply_remote(&c, &op, 100).unwrap();
+        }
+        assert_eq!(pending_images(&c, 10, i64::MAX).unwrap().len(), 1);
+        set_checkpoint(&c, "gdrive", "{\"token\":\"42\"}").unwrap();
+        set_checkpoint(&c, "relay", "7").unwrap();
+        trim_outbox(&c, outbox_head(&c).unwrap()).unwrap();
+
+        let (first, last) = reset_drive_state(&c, "gdrive").unwrap().expect("snapshot");
+        assert_eq!(
+            checkpoint(&c, "gdrive").unwrap(),
+            None,
+            "page token forgotten"
+        );
+        assert_eq!(checkpoint(&c, "relay").unwrap().as_deref(), Some("7"));
+        assert!(dead_owned_blobs(&c).unwrap().is_empty());
+        let owned: i64 = c
+            .query_row("SELECT COUNT(*) FROM sync_blob_owned", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(owned, 0, "the blobs are gone from Drive");
+        assert!(pending_images(&c, 10, i64::MAX).unwrap().is_empty());
+        assert_eq!(uploads(&c), [KEY], "its own image goes up again");
+        // The snapshot holds the whole state, but not the image nobody can upload.
+        let ops = outbox_after(&c, first - 1, usize::MAX).unwrap();
+        assert_eq!(ops.last().unwrap().0, last);
+        let kinds: Vec<_> = ops.iter().map(|(_, op)| &op.kind).collect();
+        assert!(kinds
+            .iter()
+            .any(|k| matches!(k, OpKind::Add { text, .. } if text == "text")));
+        assert!(kinds
+            .iter()
+            .any(|k| matches!(k, OpKind::AddImage { id, .. } if id == KEY)));
+        assert!(!kinds
+            .iter()
+            .any(|k| matches!(k, OpKind::AddImage { id, .. } if id == other)));
+
+        // Sync off: only the bookkeeping is reset.
+        set_emitting(&c, false).unwrap();
+        assert_eq!(reset_drive_state(&c, "gdrive").unwrap(), None);
     }
 }

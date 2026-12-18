@@ -22,6 +22,9 @@ export function SyncSection({ settings, save }: Props) {
   const [busy, setBusy] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  // Two-step confirm (as "clear history"): native confirm() would hide the panel.
+  const [confirmWipe, setConfirmWipe] = useState(false);
+  const [wiping, setWiping] = useState(false);
 
   useEffect(() => setRelayUrl(settings.syncRelayUrl), [settings.syncRelayUrl]);
 
@@ -77,6 +80,25 @@ export function SyncSection({ settings, save }: Props) {
       setMessage(String(e));
     }
     setStatus(await api.syncStatus().catch(() => null));
+  };
+
+  const wipe = async () => {
+    if (!confirmWipe) {
+      setConfirmWipe(true);
+      return;
+    }
+    setConfirmWipe(false);
+    setWiping(true);
+    setMessage("Drive 上の同期データを削除中…");
+    try {
+      const n = await api.gdriveWipe();
+      setMessage(`Drive 上の ${n.toLocaleString()} 件を削除しました`);
+    } catch (e) {
+      setMessage(`削除できませんでした: ${String(e)}`);
+    } finally {
+      setWiping(false);
+      setStatus(await api.syncStatus().catch(() => null));
+    }
   };
 
   const mode = settings.syncMode;
@@ -224,6 +246,25 @@ export function SyncSection({ settings, save }: Props) {
                 onClick={() => void save({ ...settings, syncRelayUrl: relayUrl })}
               >
                 適用
+              </button>
+            </span>
+          </div>
+        )}
+
+        {showDrive && driveAvailable && loggedIn && (
+          <div className="field">
+            <span>
+              Drive 上のデータを削除
+              <span className="field-hint phrases">全端末の同期データが消えます。各端末の履歴は残ります</span>
+            </span>
+            <span className="field-control">
+              <button
+                className={confirmWipe ? "button danger confirm" : "button danger"}
+                disabled={wiping}
+                onBlur={() => setConfirmWipe(false)}
+                onClick={() => void wipe()}
+              >
+                {wiping ? "削除中…" : confirmWipe ? "もう一度押して削除" : "削除…"}
               </button>
             </span>
           </div>
