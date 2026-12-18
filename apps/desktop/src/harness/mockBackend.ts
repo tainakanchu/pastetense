@@ -210,7 +210,25 @@ const RECENT_APPS: SourceApp[] = [
   { id: "com.tinyspeck.slackmacgap", name: "Slack" },
   { id: "com.1password.1password", name: "1Password" },
 ];
-let fingerprint: string | null = "7f3a-c21e";
+// `?scenario=settings-nosync`: no sync code yet; `settings-legacy`: still on a passphrase.
+let fingerprint: string | null = scenario === "settings-nosync" ? null : "7f3a-c21e";
+let keyKind: SyncStatus["keyKind"] = fingerprint ? (scenario === "settings-legacy" ? "passphrase" : "code") : null;
+let syncCode: string | null = keyKind === "code" ? mockCode() : null;
+
+/** A code shaped like the real one (`PTSC-` + 14 groups of 4 Crockford characters). */
+function mockCode(): string {
+  const abc = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+  const bytes = crypto.getRandomValues(new Uint8Array(56));
+  const body = Array.from(bytes, (b) => abc[b % 32]).join("");
+  return `PTSC-${body.match(/.{4}/g)!.join("-")}`;
+}
+
+function fingerprintOf(code: string): string {
+  let h = 0;
+  for (const c of code.replace(/[\s-]/g, "").toUpperCase()) h = (h * 31 + (c.codePointAt(0) ?? 0)) >>> 0;
+  const hex = h.toString(16).padStart(8, "0");
+  return `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
+}
 // `?scenario=settings-nodrive`: a build without a Google client id; `settings-login`: signed out.
 const driveAvailable = scenario !== "settings-nodrive";
 let driveLoggedIn = driveAvailable && scenario !== "settings-login";
@@ -237,9 +255,10 @@ function syncStatus(): SyncStatus {
     mode,
     fingerprint,
     keyStore: fingerprint ? "keychain" : null,
+    keyKind,
     pending: 0,
     transports,
-    error: mode !== "off" && !fingerprint ? "同期パスフレーズが未設定です" : null,
+    error: mode !== "off" && !fingerprint ? "同期コードが未設定です" : null,
     driveAvailable,
     driveLoggedIn,
   };
@@ -354,13 +373,23 @@ export const mockBackend: Backend = {
   suspendHotkey: () => delay(undefined),
   recentSourceApps: () => delay(RECENT_APPS.map((a) => ({ ...a }))),
   syncStatus: () => delay(syncStatus()),
-  syncSetPassphrase: (passphrase) => {
-    let h = 0;
-    for (const c of passphrase) h = (h * 31 + (c.codePointAt(0) ?? 0)) >>> 0;
-    const hex = h.toString(16).padStart(8, "0");
-    fingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}`;
-    return delay(fingerprint, 500);
+  syncCreateCode: () => {
+    syncCode = mockCode();
+    keyKind = "code";
+    fingerprint = fingerprintOf(syncCode);
+    return delay({ fingerprint, code: syncCode }, 150);
   },
+  syncJoinCode: (code) => {
+    const body = code.replace(/[\s-]/g, "").toUpperCase().replace(/^PTSC(?=.{56}$)/, "");
+    if (body.length !== 56 || !/^[0-9A-HJKMNP-TV-Z]+$/.test(body))
+      return Promise.reject("同期コードの形式が違います（PTSC- で始まるコードを貼り付けてください）");
+    syncCode = `PTSC-${body.match(/.{4}/g)!.join("-")}`;
+    keyKind = "code";
+    fingerprint = fingerprintOf(syncCode);
+    return delay(fingerprint, 150);
+  },
+  syncRevealCode: () => (syncCode ? delay(syncCode) : Promise.reject("同期コードが設定されていません")),
+  syncCopyCode: () => (syncCode ? delay(undefined) : Promise.reject("同期コードが設定されていません")),
   gdriveLogin: () =>
     new Promise<void>((resolve, reject) => {
       // Simulates the browser round trip.

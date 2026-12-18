@@ -22,10 +22,12 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
 use tokio::sync::watch;
+use zeroize::Zeroizing;
 
 use crate::db;
 use crate::images::{self, ImageStore};
 use crate::state::lock;
+use crypto::keystore::{self, SecretStore};
 use crypto::Keys;
 use gdrive::{DriveApi, DriveAuth, GDriveTransport, GoogleDrive};
 use relay::RelayTransport;
@@ -133,6 +135,9 @@ pub struct SyncStatus {
     pub fingerprint: Option<String>,
     /// Where the key is stored: "keychain" or "local" (plaintext in the DB).
     pub key_store: Option<&'static str>,
+    /// "code" (a sync code) or "passphrase" (legacy, before 0.1.4); `None`
+    /// before sync is set up.
+    pub key_kind: Option<&'static str>,
     pub pending: u64,
     pub transports: Vec<TransportStatus>,
     pub error: Option<String>,
@@ -167,6 +172,8 @@ pub struct SyncHandle {
     drive_opts: gdrive::Options,
     login_cancel: Mutex<Option<oneshot::Sender<()>>>,
     images: Option<Arc<ImageStore>>,
+    /// Where the sync secret is kept (the OS keychain; a fake one in tests).
+    secrets: Arc<dyn SecretStore>,
     #[cfg(test)]
     fake_drive: Option<gdrive::fake::FakeDrive>,
 }
@@ -220,6 +227,7 @@ impl SyncHandle {
             drive_opts: gdrive::Options::default(),
             login_cancel: Mutex::new(None),
             images: None,
+            secrets: Arc::new(crypto::keystore::OsKeychain),
             #[cfg(test)]
             fake_drive: None,
         }
@@ -282,18 +290,39 @@ impl SyncHandle {
         s
     }
 
+    /// A secret from the keychain, or (no keychain: Linux dev builds) the DB.
+    fn load_secret(
+        &self,
+        account: &str,
+        meta_key: &str,
+    ) -> Result<Option<(Zeroizing<String>, &'static str)>, String> {
+        if let Some(v) = self.secrets.load(account)? {
+            return Ok(Some((Zeroizing::new(v), "keychain")));
+        }
+        let local = store::meta(&lock(&self.db), meta_key).map_err(|e| e.to_string())?;
+        Ok(local.map(|v| (Zeroizing::new(v), "local")))
+    }
+
     fn load_keys(&self) -> Result<Option<(Keys, &'static str)>, String> {
         if let Some(k) = lock(&self.keys).clone() {
             return Ok(Some(k));
         }
-        let loaded = match crypto::keystore::load()? {
-            Some(master) => Some((Keys::from_master(&master), "keychain")),
-            None => {
-                let conn = lock(&self.db);
-                match store::meta(&conn, "master").map_err(|e| e.to_string())? {
-                    Some(hex) => Some((Keys::from_master(&crypto::parse_master(&hex)?), "local")),
-                    None => None,
+        let kind = store::meta(&lock(&self.db), "key_kind").map_err(|e| e.to_string())?;
+        let loaded = if kind.as_deref() == Some("code") {
+            match self.load_secret(keystore::CODE, "code_secret")? {
+                Some((hex, place)) => {
+                    let secret = Zeroizing::new(crypto::parse_secret(&hex)?);
+                    Some((Keys::from_master(&crypto::code_master(&secret)), place))
                 }
+                None => None,
+            }
+        } else {
+            // Legacy: the master derived from a passphrase.
+            match self.load_secret(keystore::MASTER, "master")? {
+                Some((hex, place)) => {
+                    Some((Keys::from_master(&crypto::parse_master(&hex)?), place))
+                }
+                None => None,
             }
         };
         // Keys must belong to the group the local state was built for.
@@ -307,31 +336,53 @@ impl SyncHandle {
         Ok(loaded)
     }
 
-    /// Store a new master key (from `crypto::derive_master`). Switching to a
-    /// different group resets the merge state for the new group.
-    pub fn set_master(&self, master: &crypto::Master) -> Result<String, String> {
+    /// Join the group of a sync code (a new one, or one pasted from another
+    /// device). The secret goes to the keychain (never the DB where there is
+    /// one); a legacy passphrase key is dropped. Switching to a different
+    /// group resets the merge state for the new group. Returns the fingerprint.
+    pub fn set_code(&self, secret: &crypto::CodeSecret) -> Result<String, String> {
         // Running transports belong to the previous group.
         self.stop();
-        let keys = Keys::from_master(master);
-        let in_keychain = crypto::keystore::save(master)?;
+        let keys = Keys::from_master(&crypto::code_master(secret));
+        let hex_secret = Zeroizing::new(hex::encode(secret));
+        let in_keychain = self.secrets.save(keystore::CODE, &hex_secret)?;
+        let kind = if in_keychain { "keychain" } else { "local" };
         {
             let conn = lock(&self.db);
             let res = if in_keychain {
-                store::del_meta(&conn, "master")
+                store::del_meta(&conn, "code_secret")
             } else {
                 // TODO: plaintext fallback (platforms without a supported OS keychain;
                 // only Linux dev builds, where the history key is a plaintext file too).
-                store::set_meta(&conn, "master", &hex::encode(master))
+                store::set_meta(&conn, "code_secret", &hex_secret)
             };
-            let kind = if in_keychain { "keychain" } else { "local" };
-            res.and_then(|_| store::set_group(&conn, &keys.group_id))
+            res.and_then(|_| store::del_meta(&conn, "master"))
+                .and_then(|_| store::set_group(&conn, &keys.group_id))
                 .and_then(|_| store::set_meta(&conn, "fingerprint", &keys.fingerprint()))
                 .and_then(|_| store::set_meta(&conn, "key_store", kind))
+                .and_then(|_| store::set_meta(&conn, "key_kind", "code"))
                 .map_err(|e| e.to_string())?;
         }
+        if let Err(e) = self.secrets.delete(keystore::MASTER) {
+            eprintln!("pastetense: sync: legacy key not removed: {e}");
+        }
         let fp = keys.fingerprint();
-        *lock(&self.keys) = Some((keys, if in_keychain { "keychain" } else { "local" }));
+        *lock(&self.keys) = Some((keys, kind));
         Ok(fp)
+    }
+
+    /// The sync code of this device's group, to show or copy (only for a
+    /// group set up with a code).
+    pub fn code(&self) -> Result<Zeroizing<String>, String> {
+        let kind = store::meta(&lock(&self.db), "key_kind").map_err(|e| e.to_string())?;
+        if kind.as_deref() != Some("code") {
+            return Err("同期コードが設定されていません".into());
+        }
+        let (hex, _) = self
+            .load_secret(keystore::CODE, "code_secret")?
+            .ok_or("同期コードが見つかりません")?;
+        let secret = Zeroizing::new(crypto::parse_secret(&hex)?);
+        Ok(Zeroizing::new(crypto::format_code(&secret)))
     }
 
     fn stop(&self) {
@@ -390,6 +441,14 @@ impl SyncHandle {
                 Some("local") => Some("local"),
                 _ => None,
             };
+            if status.fingerprint.is_some() {
+                let kind = store::meta(&conn, "key_kind").map_err(err)?;
+                status.key_kind = Some(if kind.as_deref() == Some("code") {
+                    "code"
+                } else {
+                    "passphrase"
+                });
+            }
         }
         store::set_emitting_images(&lock(&self.db), cfg.images_on()).map_err(err)?;
         if cfg.mode == SyncMode::Off {
@@ -398,7 +457,7 @@ impl SyncHandle {
         }
         let Some((keys, _)) = self.load_keys()? else {
             store::set_emitting(&lock(&self.db), false).map_err(err)?;
-            return Err("同期パスフレーズが未設定です".into());
+            return Err("同期コードが未設定です".into());
         };
 
         let (device, snapshot) = {
@@ -526,6 +585,12 @@ impl SyncHandle {
         ));
         let http = Arc::new(http::ReqwestHttp::new()?);
         Ok(AnyDrive::Google(GoogleDrive::new(http, client, auth)))
+    }
+
+    #[cfg(test)]
+    fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.secrets = secrets;
+        self
     }
 
     #[cfg(test)]
@@ -848,11 +913,14 @@ mod tests {
 
     use super::*;
     use crate::db::{list, open_in_memory, save, toggle_pin};
+    use crypto::keystore::{MemKeychain, NoKeychain};
     use gdrive::fake::FakeDrive;
 
     struct Device {
         db: Db,
         sync: SyncHandle,
+        /// This device's (fake) keychain.
+        keychain: Arc<MemKeychain>,
         changes: Arc<AtomicUsize>,
         /// Image store (image sync tests) and its temp dir.
         images: Option<(Arc<ImageStore>, tempfile::TempDir)>,
@@ -888,8 +956,16 @@ mod tests {
             Self::build(master, cfg, drive, fast(), true)
         }
 
-        fn build(
-            master: &crypto::Master,
+        /// A device that joined with a sync code (keychain: in memory).
+        fn with_code(secret: &crypto::CodeSecret, cfg: &SyncConfig, drive: &FakeDrive) -> Self {
+            let d = Self::bare(cfg, drive, fast(), false);
+            d.sync.set_code(secret).unwrap();
+            d.sync.restart(cfg);
+            d
+        }
+
+        /// A device whose sync is not set up yet.
+        fn bare(
             cfg: &SyncConfig,
             drive: &FakeDrive,
             opts: gdrive::Options,
@@ -898,13 +974,15 @@ mod tests {
             let db: Db = Arc::new(Mutex::new(open_in_memory().unwrap()));
             let changes = Arc::new(AtomicUsize::new(0));
             let c = changes.clone();
+            let keychain = Arc::new(MemKeychain::default());
             let mut sync = SyncHandle::new(
                 db.clone(),
                 Arc::new(move || {
                     c.fetch_add(1, Ordering::SeqCst);
                 }),
             )
-            .with_fake_drive(drive.clone(), opts);
+            .with_fake_drive(drive.clone(), opts)
+            .with_secrets(keychain.clone());
             let images = with_images.then(|| {
                 let dir = tempfile::tempdir().unwrap();
                 let store = Arc::new(crate::images::tests::store_in(dir.path()));
@@ -913,21 +991,57 @@ mod tests {
             if let Some((store, _)) = &images {
                 sync = sync.with_images(store.clone());
             }
-            // Bypass the OS keychain in tests: store as the Linux fallback does.
-            {
-                let conn = lock(&db);
-                let keys = Keys::from_master(master);
-                store::set_meta(&conn, "master", &hex::encode(master)).unwrap();
-                store::set_group(&conn, &keys.group_id).unwrap();
-                store::set_meta(&conn, "fingerprint", &keys.fingerprint()).unwrap();
-            }
             sync.restart(cfg);
             Self {
                 db,
                 sync,
+                keychain,
                 changes,
                 images,
             }
+        }
+
+        /// A device set up before 0.1.4 with a passphrase (legacy master key),
+        /// stored as the Linux fallback does (in the DB).
+        fn build(
+            master: &crypto::Master,
+            cfg: &SyncConfig,
+            drive: &FakeDrive,
+            opts: gdrive::Options,
+            with_images: bool,
+        ) -> Self {
+            let d = Self::bare(&SyncConfig::default(), drive, opts, with_images);
+            {
+                let conn = lock(&d.db);
+                let keys = Keys::from_master(master);
+                store::set_meta(&conn, "master", &hex::encode(master)).unwrap();
+                store::set_group(&conn, &keys.group_id).unwrap();
+                store::set_meta(&conn, "fingerprint", &keys.fingerprint()).unwrap();
+                store::set_meta(&conn, "key_store", "local").unwrap();
+            }
+            d.sync.restart(cfg);
+            d
+        }
+
+        /// A legacy device whose master key is in the (fake) OS keychain, as on macOS / Windows.
+        fn legacy_in_keychain(
+            master: &crypto::Master,
+            cfg: &SyncConfig,
+            drive: &FakeDrive,
+        ) -> Self {
+            let d = Self::bare(&SyncConfig::default(), drive, fast(), false);
+            d.keychain
+                .save(crypto::keystore::MASTER, &hex::encode(master))
+                .unwrap();
+            {
+                let conn = lock(&d.db);
+                let keys = Keys::from_master(master);
+                store::set_group(&conn, &keys.group_id).unwrap();
+                store::set_meta(&conn, "fingerprint", &keys.fingerprint()).unwrap();
+                store::set_meta(&conn, "key_store", "keychain").unwrap();
+            }
+            d.sync.restart(cfg);
+            d
         }
 
         fn store(&self) -> &ImageStore {
@@ -1186,7 +1300,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_passphrase_is_a_different_group() {
+    fn wrong_key_is_a_different_group() {
         let drive = FakeDrive::default();
         let cfg = drive_cfg();
         let a = Device::new(&[1u8; 32], &cfg, &drive);
@@ -1571,5 +1685,198 @@ mod tests {
             err == gdrive::LOGIN_REQUIRED || err.contains("Google Drive"),
             "{err}"
         );
+    }
+
+    // ------------------------------------------------------------ sync codes
+
+    #[test]
+    fn two_devices_with_the_same_code_converge() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let secret = crypto::new_code_secret().unwrap();
+        let code = crypto::format_code(&secret);
+        let a = Device::with_code(&secret, &cfg, &drive);
+        // B pastes the code, typed sloppily.
+        let pasted = crypto::parse_code(&format!(" {} ", code.to_lowercase())).unwrap();
+        let b = Device::with_code(&pasted, &cfg, &drive);
+        scenario(&a, &b);
+        let (sa, sb) = (a.sync.status(), b.sync.status());
+        assert_eq!(sa.fingerprint, sb.fingerprint);
+        assert_eq!(sa.key_kind, Some("code"));
+        assert_eq!(sa.key_store, Some("keychain"));
+        assert_eq!(a.sync.code().unwrap().as_str(), code);
+        assert_eq!(b.sync.code().unwrap().as_str(), code);
+        // A device with another code is another group.
+        let c = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(c.view().is_empty());
+        assert_ne!(c.sync.status().fingerprint, sa.fingerprint);
+    }
+
+    #[test]
+    fn legacy_passphrase_devices_keep_syncing() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let master = crypto::legacy_passphrase_master("correct horse battery").unwrap();
+        // One stored as on macOS / Windows (keychain), one as on Linux (DB).
+        let a = Device::legacy_in_keychain(&master, &cfg, &drive);
+        let b = Device::new(&master, &cfg, &drive);
+        scenario(&a, &b);
+        let st = a.sync.status();
+        assert_eq!(st.key_kind, Some("passphrase"));
+        assert_eq!(st.key_store, Some("keychain"));
+        assert_eq!(st.fingerprint, b.sync.status().fingerprint);
+        assert!(a.sync.code().is_err(), "no code to show for a passphrase");
+        // A code with the same bits is not that group.
+        assert_ne!(
+            Keys::from_master(&crypto::code_master(&master)).group_id,
+            Keys::from_master(&master).group_id
+        );
+    }
+
+    #[test]
+    fn switching_from_a_passphrase_to_a_code() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let master = [41u8; 32];
+        let old_group = Keys::from_master(&master).group_id;
+        let a = Device::legacy_in_keychain(&master, &cfg, &drive);
+        let b = Device::new(&master, &cfg, &drive);
+        let c = Device::new(&master, &cfg, &drive);
+        a.copy("before the switch");
+        wait_until("B and C synced", || {
+            b.view().len() == 1 && c.view().len() == 1
+        });
+        wait_until("A pushed", || a.sync.status().pending == 0);
+
+        // A makes a new code (a new group).
+        let secret = crypto::new_code_secret().unwrap();
+        let fp = a.sync.set_code(&secret).unwrap();
+        a.sync.restart(&cfg);
+        let st = a.sync.status();
+        assert_eq!(st.key_kind, Some("code"));
+        assert_eq!(st.fingerprint.as_deref(), Some(fp.as_str()));
+        assert_ne!(st.fingerprint, b.sync.status().fingerprint);
+        assert_eq!(
+            a.keychain.load(crypto::keystore::MASTER).unwrap(),
+            None,
+            "legacy key dropped"
+        );
+        let a_dev = store::device_id(&lock(&a.db)).unwrap();
+        wait_until("A's old-group files are cleaned up", || {
+            drive
+                .files()
+                .iter()
+                .filter(|(m, _)| m.props["d"] == a_dev)
+                .all(|(m, _)| m.props["g"] != old_group)
+        });
+
+        // B pastes the new code: its history goes along into the new group.
+        b.copy("only B had this");
+        wait_until("C (old group) gets B's copy", || c.view().len() == 2);
+        b.sync
+            .set_code(&crypto::parse_code(&a.sync.code().unwrap()).unwrap())
+            .unwrap();
+        b.sync.restart(&cfg);
+        assert_eq!(b.sync.status().fingerprint.as_deref(), Some(fp.as_str()));
+        wait_until("A and B converge in the new group", || {
+            a.view().len() == 2 && b.view() == a.view()
+        });
+        a.copy("after the switch");
+        wait_until("B gets it", || b.view().len() == 3);
+
+        // C, still on the passphrase, keeps its old group and sees nothing new.
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(c.view().len(), 2, "{:?}", c.view());
+        assert_eq!(c.sync.status().key_kind, Some("passphrase"));
+    }
+
+    #[test]
+    fn the_sync_secret_never_reaches_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite3");
+        let db: Db = Arc::new(Mutex::new(crate::db::open_unencrypted(&path).unwrap()));
+        let keychain = Arc::new(MemKeychain::default());
+        let drive = FakeDrive::default();
+        let sync = SyncHandle::new(db.clone(), Arc::new(|| {}))
+            .with_fake_drive(drive.clone(), fast())
+            .with_secrets(keychain.clone());
+        let secret = crypto::new_code_secret().unwrap();
+        sync.set_code(&secret).unwrap();
+        let cfg = drive_cfg();
+        {
+            let conn = lock(&db);
+            let mut settings = db::load_settings(&conn).unwrap();
+            settings.sync_mode = cfg.mode;
+            db::save_settings(&conn, &settings).unwrap();
+            save(&conn, "hello", 1).unwrap();
+        }
+        sync.restart(&cfg);
+        wait_until("pushed", || {
+            let st = sync.status();
+            st.pending == 0 && st.transports[0].last_sync_at.is_some()
+        });
+        let code = sync.code().unwrap();
+        assert_eq!(sync.status().key_store, Some("keychain"));
+        assert!(keychain.load(crypto::keystore::CODE).unwrap().is_some());
+        sync.stop();
+        lock(&db)
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let master = crypto::code_master(&secret);
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            bytes.extend(std::fs::read(entry.unwrap().path()).unwrap());
+        }
+        assert!(
+            bytes.windows(5).any(|w| w == b"hello"),
+            "the scan sees the plain DB"
+        );
+        let needles: Vec<(&str, Vec<u8>)> = vec![
+            ("secret", secret.to_vec()),
+            ("secret hex", hex::encode(secret).into_bytes()),
+            ("secret HEX", hex::encode_upper(secret).into_bytes()),
+            ("code", code.as_bytes().to_vec()),
+            ("code body", code.replace('-', "").into_bytes()),
+            (
+                "code data",
+                code.replace('-', "").as_bytes()[4..20].to_vec(),
+            ),
+            ("master", master.to_vec()),
+            ("master hex", hex::encode(master).into_bytes()),
+        ];
+        for (what, needle) in needles {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+                "{what} found in the database files"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_keychain_the_code_falls_back_to_the_local_db() {
+        // Linux development builds only (as the history key's plaintext file).
+        let db: Db = Arc::new(Mutex::new(open_in_memory().unwrap()));
+        let sync = SyncHandle::new(db.clone(), Arc::new(|| {})).with_secrets(Arc::new(NoKeychain));
+        let secret = crypto::new_code_secret().unwrap();
+        sync.set_code(&secret).unwrap();
+        sync.restart(&SyncConfig::default());
+        let st = sync.status();
+        assert_eq!(st.key_store, Some("local"));
+        assert_eq!(st.key_kind, Some("code"));
+        // Restarted app: keys and code come back from the fallback.
+        *lock(&sync.keys) = None;
+        assert!(sync.load_keys().unwrap().is_some());
+        assert_eq!(sync.code().unwrap().as_str(), crypto::format_code(&secret));
+    }
+
+    #[test]
+    fn not_set_up_reports_a_missing_code() {
+        let a = Device::bare(&drive_cfg(), &FakeDrive::default(), fast(), false);
+        let st = a.sync.status();
+        assert_eq!(st.error.as_deref(), Some("同期コードが未設定です"));
+        assert_eq!((st.fingerprint, st.key_kind), (None, None));
+        assert!(a.sync.code().is_err());
     }
 }

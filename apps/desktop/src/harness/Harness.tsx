@@ -8,6 +8,7 @@
  *   settings variants: settings-relay (Drive+relay), settings-login (signed out), settings-nodrive,
  *                      settings-excluded (two excluded apps; "＋ 追加" lists recent apps),
  *                      settings-images (image sync on)
+ *                      settings-nosync (no sync code yet), settings-legacy (still on a passphrase)
  *   ?scenario=excluded  one hole from an excluded app near the top
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
  *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__pastetenseMock

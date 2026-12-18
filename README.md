@@ -26,7 +26,7 @@ macOS と Windows の軽量クリップボード履歴
 - **Holes, not secrets** — copies marked "don't record" (password managers), or made in apps you exclude, leave only *when* and *why*<br>「記録しない」印のコピーや除外したアプリでのコピーは中身を残さず「いつ・なぜ」だけを穴として表示
 - **Secret hold** (opt-in) — re-paste a password for a few minutes, memory only<br>秘密のコピーの一時保持（任意）。数分だけメモリ上に保持
 - **Encrypted at rest** — SQLCipher + OS keychain<br>履歴と画像は端末内でも暗号化（鍵は OS のキーチェーン）
-- **E2E-encrypted sync** via Google Drive and/or your own relay, images optional via Drive (experimental)<br>Google ドライブ / 自前リレーでエンドツーエンド暗号化の同期。画像も Drive で同期可（実験的）
+- **E2E-encrypted sync** via Google Drive and/or your own relay, paired with a generated sync code (no passphrase); images optional via Drive (experimental)<br>Google ドライブ / 自前リレーでエンドツーエンド暗号化の同期。端末はアプリが作る同期コードでつなぐ（パスフレーズ不要）。画像も Drive で同期可（実験的）
 - **Restore clipboard** after paste (opt-in)<br>貼り付け後にクリップボードを元に戻す（任意）
 
 ## Install / インストール
@@ -54,7 +54,7 @@ Details / 詳細: [docs/setup.md](docs/setup.md)
 
 - [Usage / 使い方](docs/usage.md) — keys, holes, images
 - [Data & privacy / データとプライバシー](docs/privacy.md) — encryption, secret hold, restore clipboard
-- [Sync / 同期](docs/sync.md) — Google Drive setup, relay, E2E encryption
+- [Sync / 同期](docs/sync.md) — Google Drive setup, sync code, relay, E2E encryption
 - [Setup & release / セットアップ・リリース](docs/setup.md) — permissions, signing, updater, release
 - [Sync relay / 同期リレー](packages/sync-relay/README.md) — Cloudflare Workers deployment
 

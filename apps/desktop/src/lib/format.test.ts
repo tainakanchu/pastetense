@@ -37,6 +37,7 @@ describe("syncStatusLine", () => {
     mode: "gdrive+relay",
     fingerprint: "abcd-1234",
     keyStore: "keychain",
+    keyKind: "code",
     pending: 0,
     transports: [],
     error: null,
@@ -48,8 +49,8 @@ describe("syncStatusLine", () => {
     expect(syncStatusLine({ ...base, mode: "off" })).toBe("同期オフ");
   });
   it("shows a global error first", () => {
-    expect(syncStatusLine({ ...base, error: "同期パスフレーズが未設定です" }, now)).toBe(
-      "エラー: 同期パスフレーズが未設定です",
+    expect(syncStatusLine({ ...base, error: "同期コードが未設定です" }, now)).toBe(
+      "エラー: 同期コードが未設定です",
     );
   });
   it("summarizes each transport", () => {
@@ -84,6 +85,7 @@ describe("syncStatusTone", () => {
     mode: "gdrive+relay",
     fingerprint: "x",
     keyStore: "keychain",
+    keyKind: "code",
     pending: 0,
     transports: [],
     error: null,

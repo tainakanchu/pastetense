@@ -312,23 +312,57 @@ pub async fn sync_status(state: State<'_, AppState>) -> CmdResult<SyncStatus> {
     Ok(state.sync.status())
 }
 
-/// Derive keys from the passphrase (Argon2id, ~0.5 s) and restart sync.
-/// Returns the group fingerprint to compare across devices.
+#[derive(Debug, Serialize)]
+pub struct NewCode {
+    fingerprint: String,
+    code: String,
+}
+
+/// Start a new sync group: a random 256-bit secret, shown once as a sync
+/// code to paste on the other devices. Returns the code and the group's fingerprint.
 #[tauri::command]
-pub async fn sync_set_passphrase(
-    state: State<'_, AppState>,
-    passphrase: String,
-) -> CmdResult<String> {
-    let master =
-        tauri::async_runtime::spawn_blocking(move || sync::crypto::derive_master(&passphrase))
-            .await
-            .map_err(err)??;
-    let fingerprint = state.sync.set_master(&master)?;
+pub async fn sync_create_code(state: State<'_, AppState>) -> CmdResult<NewCode> {
+    let secret = zeroize::Zeroizing::new(sync::crypto::new_code_secret()?);
+    let fingerprint = state.sync.set_code(&secret)?;
+    restart_sync(&state)?;
+    Ok(NewCode {
+        fingerprint,
+        code: sync::crypto::format_code(&secret),
+    })
+}
+
+/// Join the group of a sync code made on another device. Returns the fingerprint.
+#[tauri::command]
+pub async fn sync_join_code(state: State<'_, AppState>, code: String) -> CmdResult<String> {
+    let code = zeroize::Zeroizing::new(code);
+    let secret = zeroize::Zeroizing::new(sync::crypto::parse_code(&code)?);
+    let fingerprint = state.sync.set_code(&secret)?;
+    restart_sync(&state)?;
+    Ok(fingerprint)
+}
+
+/// The sync code of this device's group (shown on request in Settings).
+#[tauri::command]
+pub async fn sync_reveal_code(state: State<'_, AppState>) -> CmdResult<String> {
+    Ok(state.sync.code()?.to_string())
+}
+
+/// Put the sync code on the clipboard with the "do not record" markers, the
+/// way a held secret is pasted: our own watcher skips it (at most a hole
+/// elsewhere), and other clipboard managers skip it too.
+#[tauri::command]
+pub async fn sync_copy_code(state: State<'_, AppState>) -> CmdResult<()> {
+    let code = state.sync.code()?;
+    state.mark_concealed_self_write();
+    platform::write_concealed(&code).map_err(|e| format!("クリップボードに書き込めません: {e}"))
+}
+
+fn restart_sync(state: &AppState) -> CmdResult<()> {
     let settings = db::load_settings(&state.db()).map_err(err)?;
     state
         .sync
         .restart(&sync::SyncConfig::from_settings(&settings));
-    Ok(fingerprint)
+    Ok(())
 }
 
 /// Google sign-in (system browser + loopback redirect). Resolves once signed

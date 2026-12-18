@@ -152,9 +152,11 @@ export interface TransportStatus {
 
 export interface SyncStatus {
   mode: SyncMode;
-  /** Short code derived from the passphrase; equal on devices that sync together. */
+  /** Short code derived from the group's key; equal on devices that sync together. */
   fingerprint: string | null;
   keyStore: "keychain" | "local" | null;
+  /** "code": a sync code; "passphrase": legacy (before 0.1.4); null: not set up. */
+  keyKind: "code" | "passphrase" | null;
   pending: number;
   transports: TransportStatus[];
   error: string | null;
@@ -162,6 +164,12 @@ export interface SyncStatus {
   driveAvailable: boolean;
   /** Signed in to Google (a refresh token is stored on this device). */
   driveLoggedIn: boolean;
+}
+
+/** A new sync group: its code (to paste on other devices) and fingerprint. */
+export interface NewSyncCode {
+  fingerprint: string;
+  code: string;
 }
 
 export type PasteMode = "paste" | "copy";
@@ -213,8 +221,14 @@ export interface Backend {
   /** Apps seen copying since launch, most recent first (memory only, max 15). */
   recentSourceApps(): Promise<SourceApp[]>;
   syncStatus(): Promise<SyncStatus>;
-  /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
-  syncSetPassphrase(passphrase: string): Promise<string>;
+  /** Starts a new sync group with a random code (moves this device to it). */
+  syncCreateCode(): Promise<NewSyncCode>;
+  /** Joins the group of a code from another device. Rejects on a typo (checksum). Returns the fingerprint. */
+  syncJoinCode(code: string): Promise<string>;
+  /** This device's sync code (only when set up with a code). */
+  syncRevealCode(): Promise<string>;
+  /** Copies the sync code with the "do not record" markers (never kept in any history). */
+  syncCopyCode(): Promise<void>;
   /** Opens the system browser; resolves once signed in. Rejects on cancel / timeout (5 min). */
   gdriveLogin(): Promise<void>;
   gdriveCancelLogin(): Promise<void>;
@@ -252,7 +266,10 @@ const tauriBackend: Backend = {
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   recentSourceApps: () => invoke<SourceApp[]>("recent_source_apps"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
-  syncSetPassphrase: (passphrase) => invoke<string>("sync_set_passphrase", { passphrase }),
+  syncCreateCode: () => invoke<NewSyncCode>("sync_create_code"),
+  syncJoinCode: (code) => invoke<string>("sync_join_code", { code }),
+  syncRevealCode: () => invoke<string>("sync_reveal_code"),
+  syncCopyCode: () => invoke<void>("sync_copy_code"),
   gdriveLogin: () => invoke<void>("gdrive_login"),
   gdriveCancelLogin: () => invoke<void>("gdrive_cancel_login"),
   gdriveLogout: () => invoke<void>("gdrive_logout"),
@@ -290,8 +307,10 @@ export const api = {
   suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),
   recentSourceApps: () => backend().then((b) => b.recentSourceApps()),
   syncStatus: () => backend().then((b) => b.syncStatus()),
-  /** Returns the group fingerprint. Takes ~0.5 s (key derivation). */
-  syncSetPassphrase: (passphrase: string) => backend().then((b) => b.syncSetPassphrase(passphrase)),
+  syncCreateCode: () => backend().then((b) => b.syncCreateCode()),
+  syncJoinCode: (code: string) => backend().then((b) => b.syncJoinCode(code)),
+  syncRevealCode: () => backend().then((b) => b.syncRevealCode()),
+  syncCopyCode: () => backend().then((b) => b.syncCopyCode()),
   gdriveLogin: () => backend().then((b) => b.gdriveLogin()),
   gdriveCancelLogin: () => backend().then((b) => b.gdriveCancelLogin()),
   gdriveLogout: () => backend().then((b) => b.gdriveLogout()),

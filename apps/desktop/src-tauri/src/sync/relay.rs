@@ -254,7 +254,7 @@ impl RelayTransport {
             Ok(ServerMsg::Error { code, message }) => {
                 self.disconnect();
                 if code == "auth" {
-                    // Wrong passphrase for this room: don't hammer the server.
+                    // Wrong key (sync code) for this room: don't hammer the server.
                     self.retry_at = Some(Instant::now() + BACKOFF_MAX);
                 }
                 Err(format!("relay: {code}: {message}"))
