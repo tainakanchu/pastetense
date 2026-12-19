@@ -8,6 +8,8 @@ import type {
   Hole,
   HoleReason,
   Item,
+  PairJoin,
+  PairRequest,
   PanelView,
   Settings,
   SourceApp,
@@ -210,7 +212,9 @@ const RECENT_APPS: SourceApp[] = [
   { id: "com.tinyspeck.slackmacgap", name: "Slack" },
   { id: "com.1password.1password", name: "1Password" },
 ];
-// `?scenario=settings-nosync`: no sync code yet; `settings-legacy`: still on a passphrase.
+// `?scenario=settings-nosync`: not set up yet; `settings-legacy`: on a passphrase.
+// `pair-request` / `settings-pair-request`: another device asks to join.
+// `&approve=ms`: a request made here is approved after that long; `&expire=ms`: it runs out.
 let fingerprint: string | null = scenario === "settings-nosync" ? null : "7f3a-c21e";
 let keyKind: SyncStatus["keyKind"] = fingerprint ? (scenario === "settings-legacy" ? "passphrase" : "code") : null;
 let syncCode: string | null = keyKind === "code" ? mockCode() : null;
@@ -233,6 +237,32 @@ function fingerprintOf(code: string): string {
 const driveAvailable = scenario !== "settings-nodrive";
 let driveLoggedIn = driveAvailable && scenario !== "settings-login";
 let cancelLogin: (() => void) | null = null;
+
+const pairListeners = new Set<Listener<void>>();
+const emitPair = () => pairListeners.forEach((cb) => cb());
+let pairJoin: PairJoin | null = null;
+let pairTimer: ReturnType<typeof setTimeout> | null = null;
+let pairRequests: PairRequest[] = scenario.endsWith("pair-request")
+  ? [
+      {
+        reqId: "5f0c8a7e2b9d4c1e8f3a6b0d7c2e9f14",
+        deviceLabel: "MacBook-Pro",
+        checkCode: "7KQ-M3D",
+        createdAt: Date.now() - 40_000,
+        expiresAt: Date.now() + 9 * MIN + 20_000,
+      },
+    ]
+  : [];
+
+function finishJoin(next: PairJoin) {
+  pairJoin = next;
+  if (next.state === "joined") {
+    fingerprint = next.fingerprint;
+    keyKind = "code";
+    syncCode = mockCode();
+  }
+  emitPair();
+}
 
 function syncStatus(): SyncStatus {
   const mode = settings.syncMode;
@@ -258,9 +288,11 @@ function syncStatus(): SyncStatus {
     keyKind,
     pending: 0,
     transports,
-    error: mode !== "off" && !fingerprint ? "同期コードが未設定です" : null,
+    error: mode !== "off" && !fingerprint ? "同期が未設定です" : null,
     driveAvailable,
     driveLoggedIn,
+    pairJoin,
+    pairRequests: pairRequests.filter((r) => r.expiresAt > now),
   };
 }
 let axTrusted = scenario !== "noax";
@@ -370,6 +402,7 @@ export const mockBackend: Backend = {
   onPanelShown: (cb) => on(listeners.shown, cb),
   onPanelHidden: (cb) => on(listeners.hidden, cb as Listener<void>),
   onHoleAdded: (cb) => on(listeners.hole, cb),
+  onSyncPairChanged: (cb) => on(pairListeners, cb as Listener<void>),
   suspendHotkey: () => delay(undefined),
   recentSourceApps: () => delay(RECENT_APPS.map((a) => ({ ...a }))),
   syncStatus: () => delay(syncStatus()),
@@ -379,15 +412,78 @@ export const mockBackend: Backend = {
     fingerprint = fingerprintOf(syncCode);
     return delay({ fingerprint, code: syncCode }, 150);
   },
-  syncJoinCode: (code) => {
-    const body = code.replace(/[\s-]/g, "").toUpperCase().replace(/^PTSC(?=.{56}$)/, "");
-    if (body.length !== 56 || !/^[0-9A-HJKMNP-TV-Z]+$/.test(body))
-      return Promise.reject("同期コードの形式が違います（PTSC- で始まるコードを貼り付けてください）");
-    syncCode = `PTSC-${body.match(/.{4}/g)!.join("-")}`;
-    keyKind = "code";
-    fingerprint = fingerprintOf(syncCode);
-    return delay(fingerprint, 150);
+  syncJoin: (input) => {
+    const compact = input.replace(/[\s\-‐−ー]/g, "").toUpperCase();
+    if (compact.startsWith("PTSC")) {
+      const body = compact.slice(4);
+      if (body.length !== 56 || !/^[0-9A-HJKMNP-TV-Z]+$/.test(body))
+        return Promise.reject("同期コードが正しくありません。打ち間違いがないか確認してください");
+      syncCode = `PTSC-${body.match(/.{4}/g)!.join("-")}`;
+      keyKind = "code";
+      fingerprint = fingerprintOf(syncCode);
+      return delay({ fingerprint, kind: "code" as const }, 150);
+    }
+    if ([...input.trim()].length < 10) return Promise.reject("合言葉は 10 文字以上にしてください");
+    syncCode = null;
+    keyKind = "passphrase";
+    fingerprint = fingerprintOf(input.trim());
+    return delay({ fingerprint, kind: "passphrase" as const }, 900);
   },
+  syncSetPassphrase: (passphrase) => {
+    if ([...passphrase.trim()].length < 10) return Promise.reject("合言葉は 10 文字以上にしてください");
+    syncCode = null;
+    keyKind = "passphrase";
+    fingerprint = fingerprintOf(passphrase.trim());
+    return delay(fingerprint, 900);
+  },
+  syncPairStart: () => {
+    if (!driveLoggedIn) return Promise.reject("ログインが必要です");
+    if (pairTimer) clearTimeout(pairTimer);
+    const now = Date.now();
+    pairJoin = { state: "waiting", checkCode: "7KQ-M3D", expiresAt: now + 10 * MIN, fingerprint: null, message: null };
+    const approve = params.get("approve");
+    const expire = params.get("expire");
+    if (approve)
+      pairTimer = setTimeout(
+        () => finishJoin({ state: "joined", checkCode: null, expiresAt: null, fingerprint: "7f3a-c21e", message: null }),
+        Number(approve),
+      );
+    else if (expire)
+      pairTimer = setTimeout(
+        () =>
+          finishJoin({
+            state: "expired",
+            checkCode: null,
+            expiresAt: null,
+            fingerprint: null,
+            message: "10 分以内に許可されなかったため、取り消しました",
+          }),
+        Number(expire),
+      );
+    emitPair();
+    return delay(pairJoin, 300);
+  },
+  syncPairCancel: () => {
+    if (pairTimer) clearTimeout(pairTimer);
+    pairJoin = null;
+    emitPair();
+    return delay(undefined);
+  },
+  syncPairDismiss: () => {
+    if (pairJoin?.state !== "waiting") pairJoin = null;
+    return delay(undefined);
+  },
+  syncPairApprove: (reqId) => {
+    pairRequests = pairRequests.filter((r) => r.reqId !== reqId);
+    emitPair();
+    return delay(undefined, 300);
+  },
+  syncPairReject: (reqId) => {
+    pairRequests = pairRequests.filter((r) => r.reqId !== reqId);
+    emitPair();
+    return delay(undefined, 200);
+  },
+  syncPairRefresh: () => delay(undefined),
   syncRevealCode: () => (syncCode ? delay(syncCode) : Promise.reject("同期コードが設定されていません")),
   syncCopyCode: () => (syncCode ? delay(undefined) : Promise.reject("同期コードが設定されていません")),
   gdriveLogin: () =>
@@ -452,6 +548,12 @@ export const mockControls = {
   addItem(text: string) {
     items.push(makeItem(text, Date.now()));
     emitHistory();
+  },
+  /** Another device asks to join (banner, Settings). */
+  addPairRequest(deviceLabel = "Surface-Laptop", checkCode = "H2P-9XW") {
+    const now = Date.now();
+    pairRequests.unshift({ reqId: `r${now}`, deviceLabel, checkCode, createdAt: now, expiresAt: now + 10 * MIN });
+    emitPair();
   },
   showPanel(view: PanelView = "list") {
     listeners.shown.forEach((cb) => cb(view));

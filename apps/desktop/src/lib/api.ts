@@ -155,7 +155,7 @@ export interface SyncStatus {
   /** Short code derived from the group's key; equal on devices that sync together. */
   fingerprint: string | null;
   keyStore: "keychain" | "local" | null;
-  /** "code": a sync code; "passphrase": legacy (before 0.1.4); null: not set up. */
+  /** "code": a sync code; "passphrase": a passphrase's key (typed, or received by linking); null: not set up. */
   keyKind: "code" | "passphrase" | null;
   pending: number;
   transports: TransportStatus[];
@@ -164,6 +164,45 @@ export interface SyncStatus {
   driveAvailable: boolean;
   /** Signed in to Google (a refresh token is stored on this device). */
   driveLoggedIn: boolean;
+  /** This device asked to join a group by approval ("他の端末から参加"). */
+  pairJoin: PairJoin | null;
+  /** Other devices asking to join this device's group (newest first, at most 3). */
+  pairRequests: PairRequest[];
+}
+
+/**
+ * ── Device linking ──────────────────────────────────────────────────────────
+ * Both devices are signed in to the same Google account. The new device posts
+ * a request (an ephemeral public key) to the app folder on Drive; a device that
+ * already syncs offers it to the user (panel banner, Settings, tray item) and,
+ * on 許可, seals the group's secret to that key. Never approved automatically.
+ * Both screens show the same check code (optional comparison). A request runs
+ * out after 10 minutes. Event "sync-pair-changed" fires on any change.
+ */
+export interface PairJoin {
+  state: "waiting" | "joined" | "rejected" | "expired" | "failed";
+  /** `XXX-XXX`, while waiting. */
+  checkCode: string | null;
+  /** Epoch ms, while waiting. */
+  expiresAt: number | null;
+  /** The group joined (state "joined"). */
+  fingerprint: string | null;
+  message: string | null;
+}
+
+export interface PairRequest {
+  reqId: string;
+  /** The requesting device's name as it sent it (unverified). */
+  deviceLabel: string;
+  checkCode: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+/** What "コードや合言葉を入力" took the input as. */
+export interface JoinResult {
+  fingerprint: string;
+  kind: "code" | "passphrase";
 }
 
 /** A new sync group: its code (to paste on other devices) and fingerprint. */
@@ -216,6 +255,8 @@ export interface Backend {
   onPanelHidden(cb: () => void): Promise<UnlistenFn>;
   /** Fired by Rust when a copy was deliberately not recorded. */
   onHoleAdded(cb: (hole: Hole) => void): Promise<UnlistenFn>;
+  /** Fired by Rust when device-linking state changed (refetch `syncStatus`). */
+  onSyncPairChanged(cb: () => void): Promise<UnlistenFn>;
   /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
   suspendHotkey(suspend: boolean): Promise<void>;
   /** Apps seen copying since launch, most recent first (memory only, max 15). */
@@ -223,8 +264,23 @@ export interface Backend {
   syncStatus(): Promise<SyncStatus>;
   /** Starts a new sync group with a random code (moves this device to it). */
   syncCreateCode(): Promise<NewSyncCode>;
-  /** Joins the group of a code from another device. Rejects on a typo (checksum). Returns the fingerprint. */
-  syncJoinCode(code: string): Promise<string>;
+  /**
+   * Joins a group from a sync code (starts with "PTSC"; rejects on a typo) or a
+   * passphrase (≥ 10 characters; the same groups as before 0.1.4).
+   */
+  syncJoin(input: string): Promise<JoinResult>;
+  /** Starts (or joins) the group of a passphrase the user chose (≥ 10 characters). Returns the fingerprint. */
+  syncSetPassphrase(passphrase: string): Promise<string>;
+  /** Asks the devices on the same Google account to let this one in. */
+  syncPairStart(): Promise<PairJoin>;
+  /** Stops waiting and deletes the request. */
+  syncPairCancel(): Promise<void>;
+  /** Forgets a finished join (joined / rejected / expired / failed). */
+  syncPairDismiss(): Promise<void>;
+  syncPairApprove(reqId: string): Promise<void>;
+  syncPairReject(reqId: string): Promise<void>;
+  /** Look for requests from other devices now (panel / Settings opened). */
+  syncPairRefresh(): Promise<void>;
   /** This device's sync code (only when set up with a code). */
   syncRevealCode(): Promise<string>;
   /** Copies the sync code with the "do not record" markers (never kept in any history). */
@@ -263,11 +319,19 @@ const tauriBackend: Backend = {
   onPanelShown: (cb) => listen<PanelView>("panel-shown", (e) => cb(e.payload)),
   onPanelHidden: (cb) => listen("panel-hidden", () => cb()),
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
+  onSyncPairChanged: (cb) => listen("sync-pair-changed", () => cb()),
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   recentSourceApps: () => invoke<SourceApp[]>("recent_source_apps"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
   syncCreateCode: () => invoke<NewSyncCode>("sync_create_code"),
-  syncJoinCode: (code) => invoke<string>("sync_join_code", { code }),
+  syncJoin: (input) => invoke<JoinResult>("sync_join", { input }),
+  syncSetPassphrase: (passphrase) => invoke<string>("sync_set_passphrase", { passphrase }),
+  syncPairStart: () => invoke<PairJoin>("sync_pair_start"),
+  syncPairCancel: () => invoke<void>("sync_pair_cancel"),
+  syncPairDismiss: () => invoke<void>("sync_pair_dismiss"),
+  syncPairApprove: (reqId) => invoke<void>("sync_pair_approve", { reqId }),
+  syncPairReject: (reqId) => invoke<void>("sync_pair_reject", { reqId }),
+  syncPairRefresh: () => invoke<void>("sync_pair_refresh"),
   syncRevealCode: () => invoke<string>("sync_reveal_code"),
   syncCopyCode: () => invoke<void>("sync_copy_code"),
   gdriveLogin: () => invoke<void>("gdrive_login"),
@@ -308,7 +372,14 @@ export const api = {
   recentSourceApps: () => backend().then((b) => b.recentSourceApps()),
   syncStatus: () => backend().then((b) => b.syncStatus()),
   syncCreateCode: () => backend().then((b) => b.syncCreateCode()),
-  syncJoinCode: (code: string) => backend().then((b) => b.syncJoinCode(code)),
+  syncJoin: (input: string) => backend().then((b) => b.syncJoin(input)),
+  syncSetPassphrase: (passphrase: string) => backend().then((b) => b.syncSetPassphrase(passphrase)),
+  syncPairStart: () => backend().then((b) => b.syncPairStart()),
+  syncPairCancel: () => backend().then((b) => b.syncPairCancel()),
+  syncPairDismiss: () => backend().then((b) => b.syncPairDismiss()),
+  syncPairApprove: (reqId: string) => backend().then((b) => b.syncPairApprove(reqId)),
+  syncPairReject: (reqId: string) => backend().then((b) => b.syncPairReject(reqId)),
+  syncPairRefresh: () => backend().then((b) => b.syncPairRefresh()),
   syncRevealCode: () => backend().then((b) => b.syncRevealCode()),
   syncCopyCode: () => backend().then((b) => b.syncCopyCode()),
   gdriveLogin: () => backend().then((b) => b.gdriveLogin()),
@@ -322,4 +393,5 @@ export const events = {
   onPanelShown: (cb: (view: PanelView) => void) => backend().then((b) => b.onPanelShown(cb)),
   onPanelHidden: (cb: () => void) => backend().then((b) => b.onPanelHidden(cb)),
   onHoleAdded: (cb: (hole: Hole) => void) => backend().then((b) => b.onHoleAdded(cb)),
+  onSyncPairChanged: (cb: () => void) => backend().then((b) => b.onSyncPairChanged(cb)),
 };

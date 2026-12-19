@@ -12,16 +12,18 @@ pub mod gdrive;
 pub mod http;
 pub mod oauth;
 pub mod op;
+pub mod pair;
 pub mod relay;
 pub mod store;
 pub mod transport;
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use tauri::async_runtime::JoinHandle;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 use zeroize::Zeroizing;
 
 use crate::db;
@@ -41,6 +43,10 @@ pub type OnChange = Arc<dyn Fn() + Send + Sync>;
 const PUSH_BATCH_BYTES: usize = 512 * 1024;
 /// Image blobs moved per loop turn (each up to `store::SYNC_MAX_IMAGE_BYTES`).
 const BLOBS_PER_TURN: usize = 4;
+
+/// Event: device-linking state changed (requests offered here, or this
+/// device's own request). Payload: none; listeners refetch `sync_status`.
+pub const PAIR_CHANGED: &str = "sync-pair-changed";
 
 /// Keychain account of the Google refresh token.
 const DRIVE_ACCOUNT: &str = "google-drive-refresh-token";
@@ -145,6 +151,77 @@ pub struct SyncStatus {
     pub drive_available: bool,
     /// A Google refresh token is stored.
     pub drive_logged_in: bool,
+    /// This device asked to join a group by approval (device linking).
+    pub pair_join: Option<PairJoinStatus>,
+    /// Other devices asking to join this device's group (newest first).
+    pub pair_requests: Vec<PairRequestView>,
+}
+
+/// The new device's side of device linking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairJoinStatus {
+    /// "waiting" | "joined" | "rejected" | "expired" | "failed"
+    pub state: &'static str,
+    /// The check code shown on both devices (while waiting).
+    pub check_code: Option<String>,
+    /// Epoch ms when the request runs out (while waiting).
+    pub expires_at: Option<i64>,
+    /// The group joined.
+    pub fingerprint: Option<String>,
+    pub message: Option<String>,
+}
+
+impl PairJoinStatus {
+    fn ended(state: &'static str, message: Option<String>) -> Self {
+        Self {
+            state,
+            check_code: None,
+            expires_at: None,
+            fingerprint: None,
+            message,
+        }
+    }
+}
+
+/// A request from another device, as offered to the user here.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairRequestView {
+    pub req_id: String,
+    pub device_label: String,
+    pub check_code: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Default)]
+struct PairState {
+    join: Option<PairJoinStatus>,
+    /// The running join and its request id.
+    join_req: Option<String>,
+    inbox: pair::Inbox,
+}
+
+/// Called when pairing state changed (UI event, tray item).
+type OnPair = Arc<Mutex<Option<OnChange>>>;
+
+fn fire(on_pair: &OnPair) {
+    let cb = lock(on_pair).clone();
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+/// Runs `$body` with `$a` bound to the concrete Drive API.
+macro_rules! on_drive {
+    ($api:expr, |$a:ident| $body:expr) => {
+        match $api {
+            AnyDrive::Google($a) => $body,
+            #[cfg(test)]
+            AnyDrive::Fake($a) => $body,
+        }
+    };
 }
 
 struct Ctx {
@@ -162,7 +239,21 @@ struct Ctx {
     images_on: bool,
 }
 
+/// The sync engine. Shared (`Arc`) so a device-linking task can install
+/// the received key and restart sync; `SyncHandle` owns it and stops
+/// everything when dropped.
 pub struct SyncHandle {
+    core: Arc<SyncCore>,
+}
+
+impl std::ops::Deref for SyncHandle {
+    type Target = SyncCore;
+    fn deref(&self) -> &SyncCore {
+        &self.core
+    }
+}
+
+pub struct SyncCore {
     db: Db,
     on_change: OnChange,
     outbox: watch::Sender<u64>,
@@ -174,6 +265,13 @@ pub struct SyncHandle {
     images: Option<Arc<ImageStore>>,
     /// Where the sync secret is kept (the OS keychain; a fake one in tests).
     secrets: Arc<dyn SecretStore>,
+    /// The configuration of the last `restart` (used after a device link).
+    last_cfg: Mutex<SyncConfig>,
+    pair: Arc<Mutex<PairState>>,
+    pair_hint: Arc<Notify>,
+    pair_task: Mutex<Option<JoinHandle<()>>>,
+    pair_opts: pair::Options,
+    on_pair: OnPair,
     #[cfg(test)]
     fake_drive: Option<gdrive::fake::FakeDrive>,
 }
@@ -217,7 +315,7 @@ fn clear_drive_token(db: &Db) -> Result<(), String> {
 
 impl SyncHandle {
     pub fn new(db: Db, on_change: OnChange) -> Self {
-        Self {
+        let core = SyncCore {
             db,
             on_change,
             outbox: watch::channel(0).0,
@@ -228,15 +326,377 @@ impl SyncHandle {
             login_cancel: Mutex::new(None),
             images: None,
             secrets: Arc::new(crypto::keystore::OsKeychain),
+            last_cfg: Mutex::default(),
+            pair: Arc::default(),
+            pair_hint: Arc::new(Notify::new()),
+            pair_task: Mutex::new(None),
+            pair_opts: pair::Options::default(),
+            on_pair: Arc::default(),
             #[cfg(test)]
             fake_drive: None,
+        };
+        Self {
+            core: Arc::new(core),
         }
+    }
+
+    /// Only while building (before any task holds the core).
+    fn core_mut(&mut self) -> &mut SyncCore {
+        Arc::get_mut(&mut self.core).expect("SyncHandle is configured before use")
     }
 
     /// The image store downloaded images are written to (image sync).
     pub fn with_images(mut self, store: Arc<ImageStore>) -> Self {
-        self.images = Some(store);
+        self.core_mut().images = Some(store);
         self
+    }
+
+    #[cfg(test)]
+    fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.core_mut().secrets = secrets;
+        self
+    }
+
+    #[cfg(test)]
+    fn with_fake_drive(mut self, drive: gdrive::fake::FakeDrive, opts: gdrive::Options) -> Self {
+        let core = self.core_mut();
+        core.fake_drive = Some(drive);
+        core.drive_opts = opts;
+        core.pair_opts = pair::Options {
+            join_poll: std::time::Duration::from_millis(50),
+            inbox_poll: std::time::Duration::from_millis(50),
+            inbox_idle: std::time::Duration::from_millis(400),
+            ..pair::Options::default()
+        };
+        self
+    }
+
+    /// Ask to join a group by approval on a device that already syncs (both
+    /// signed in to the same Google account). Replaces an earlier request.
+    pub async fn pair_start(&self) -> Result<PairJoinStatus, String> {
+        self.pair_cancel().await;
+        let api = self.drive_api()?;
+        let joiner = pair::Joiner::new()?;
+        let now = store::now_ms();
+        let label = pair::device_label();
+        on_drive!(&api, |a| pair::post_request(a, &joiner, &label, now).await)?;
+        let req = joiner.req_hex();
+        let deadline = now + self.pair_opts.join_ttl.as_millis() as i64;
+        let status = PairJoinStatus {
+            state: "waiting",
+            check_code: Some(joiner.check_code()),
+            expires_at: Some(deadline),
+            fingerprint: None,
+            message: None,
+        };
+        {
+            let mut st = lock(&self.pair);
+            st.join = Some(status.clone());
+            st.join_req = Some(req.clone());
+            st.inbox.own = Some(req);
+        }
+        let core = self.core.clone();
+        let task = on_drive!(api, |a| tauri::async_runtime::spawn(join_loop(
+            core, a, joiner, deadline
+        )));
+        if let Some(old) = lock(&self.pair_task).replace(task) {
+            old.abort();
+        }
+        fire(&self.on_pair);
+        Ok(status)
+    }
+}
+
+impl Drop for SyncHandle {
+    fn drop(&mut self) {
+        if let Some(t) = lock(&self.core.pair_task).take() {
+            t.abort();
+        }
+        self.core.stop();
+    }
+}
+
+/// The new device waits for the answer to its request (device linking).
+async fn join_loop<A: DriveApi + Sync>(
+    core: Arc<SyncCore>,
+    api: A,
+    joiner: pair::Joiner,
+    deadline: i64,
+) {
+    let req = joiner.req_hex();
+    let mut bad = HashSet::new();
+    let outcome = loop {
+        let now = store::now_ms();
+        if now >= deadline {
+            let _ = pair::delete_all(&api, &req).await;
+            break PairJoinStatus::ended(
+                "expired",
+                Some("10 分以内に許可されなかったため、取り消しました".into()),
+            );
+        }
+        let left = std::time::Duration::from_millis((deadline - now) as u64);
+        tokio::time::sleep(core.pair_opts.join_poll.min(left)).await;
+        match pair::poll_answer(&api, &joiner, &mut bad).await {
+            Ok(pair::JoinPoll::Waiting { bad }) => {
+                let note = (bad > 0).then(|| format!("確認できない応答を {bad} 件無視しました"));
+                core.update_join(|j| j.message = note);
+            }
+            Ok(pair::JoinPoll::Gone) => {
+                break PairJoinStatus::ended(
+                    "rejected",
+                    Some("参加リクエストが拒否されたか、取り消されました".into()),
+                );
+            }
+            Ok(pair::JoinPoll::Answered(secret)) => {
+                drop(joiner);
+                let installed = core.install_paired(&secret);
+                drop(secret);
+                // Best effort: leftovers are cleaned up by any device after 10 minutes.
+                let _ = pair::delete_all(&api, &req).await;
+                break match installed {
+                    Ok(fp) => PairJoinStatus {
+                        state: "joined",
+                        check_code: None,
+                        expires_at: None,
+                        fingerprint: Some(fp),
+                        message: None,
+                    },
+                    Err(e) => PairJoinStatus::ended("failed", Some(e)),
+                };
+            }
+            // Transient (network): keep waiting until the deadline.
+            Err(e) => core.update_join(|j| j.message = Some(e)),
+        }
+    };
+    {
+        let mut st = lock(&core.pair);
+        if st.join_req.as_deref() == Some(req.as_str()) {
+            st.join = Some(outcome);
+            st.join_req = None;
+            st.inbox.own = None;
+        }
+    }
+    fire(&core.on_pair);
+}
+
+/// The existing device's inbox: lists requests from other devices on a hint
+/// (changes feed, panel opened), every few seconds while one is offered, and
+/// once a minute otherwise.
+async fn run_inbox<A: DriveApi + Sync>(
+    api: A,
+    state: Arc<Mutex<PairState>>,
+    hint: Arc<Notify>,
+    on_pair: OnPair,
+    opts: pair::Options,
+) {
+    let mut backoff = opts.inbox_poll;
+    loop {
+        let (known, skip, mut bad) = {
+            let st = lock(&state);
+            let mut skip = st.inbox.handled.clone();
+            skip.extend(st.inbox.own.clone());
+            (st.inbox.pending.clone(), skip, st.inbox.bad_files.clone())
+        };
+        let wait = match pair::scan(&api, store::now_ms(), &known, &skip, &mut bad).await {
+            Ok(found) => {
+                backoff = opts.inbox_poll;
+                let changed;
+                let empty;
+                {
+                    let mut st = lock(&state);
+                    let st = &mut *st;
+                    let found: Vec<pair::Pending> = found
+                        .into_iter()
+                        .filter(|p| {
+                            let id = p.request.req_hex();
+                            !st.inbox.handled.contains(&id) && st.inbox.own.as_deref() != Some(&id)
+                        })
+                        .collect();
+                    let ids = |v: &[pair::Pending]| {
+                        v.iter().map(|p| p.file_id.clone()).collect::<Vec<_>>()
+                    };
+                    changed = ids(&found) != ids(&st.inbox.pending);
+                    empty = found.is_empty();
+                    st.inbox.pending = found;
+                    st.inbox.bad_files = bad;
+                }
+                if changed {
+                    fire(&on_pair);
+                }
+                if empty {
+                    opts.inbox_idle
+                } else {
+                    opts.inbox_poll
+                }
+            }
+            Err(_) => {
+                let w = backoff;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(300));
+                w
+            }
+        };
+        tokio::select! {
+            _ = hint.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+}
+
+impl SyncCore {
+    /// Called when pairing state changes (from tasks too).
+    pub fn set_on_pair(&self, f: OnChange) {
+        *lock(&self.on_pair) = Some(f);
+    }
+
+    fn update_join(&self, f: impl FnOnce(&mut PairJoinStatus)) {
+        let changed = {
+            let mut st = lock(&self.pair);
+            match st.join.as_mut().filter(|j| j.state == "waiting") {
+                Some(j) => {
+                    let before = j.clone();
+                    f(j);
+                    *j != before
+                }
+                None => false,
+            }
+        };
+        if changed {
+            fire(&self.on_pair);
+        }
+    }
+
+    /// Requests from other devices currently offered (for the tray).
+    pub fn pair_pending_count(&self) -> usize {
+        let now = store::now_ms();
+        lock(&self.pair)
+            .inbox
+            .pending
+            .iter()
+            .filter(|p| now - p.request.created_at < pair::TTL_MS)
+            .count()
+    }
+
+    /// Look for requests now (the panel or Settings was opened).
+    pub fn pair_refresh(&self) {
+        self.pair_hint.notify_one();
+    }
+
+    /// Stop waiting for approval and delete the request from Drive.
+    pub async fn pair_cancel(&self) {
+        if let Some(t) = lock(&self.pair_task).take() {
+            t.abort();
+        }
+        let req = {
+            let mut st = lock(&self.pair);
+            st.inbox.own = None;
+            let req = st.join_req.take();
+            if req.is_some() || st.join.is_some() {
+                st.join = None;
+            }
+            req
+        };
+        if let Some(req) = req {
+            if let Ok(api) = self.drive_api() {
+                let _ = on_drive!(&api, |a| pair::delete_all(a, &req).await);
+            }
+        }
+        fire(&self.on_pair);
+    }
+
+    /// Forget a finished join (joined / rejected / expired / failed).
+    pub fn pair_dismiss(&self) {
+        let mut st = lock(&self.pair);
+        if st.join.as_ref().is_some_and(|j| j.state != "waiting") {
+            st.join = None;
+        }
+    }
+
+    /// The new device received the group's secret: store it like an entered
+    /// code / passphrase key and restart sync. Returns the fingerprint.
+    fn install_paired(&self, secret: &pair::Secret) -> Result<String, String> {
+        let fp = match secret.kind {
+            pair::SecretKind::Code => self.set_code(&secret.secret)?,
+            pair::SecretKind::Master => self.set_master(&secret.secret)?,
+        };
+        let cfg = lock(&self.last_cfg).clone();
+        self.restart(&cfg);
+        Ok(fp)
+    }
+
+    /// The secret behind this device's group, to hand to an approved device.
+    fn group_secret(&self) -> Result<pair::Secret, String> {
+        let (keys, _) = self
+            .load_keys()?
+            .ok_or("この端末の同期が設定されていません")?;
+        let kind = store::meta(&lock(&self.db), "key_kind").map_err(|e| e.to_string())?;
+        let (kind, account, meta_key) = if kind.as_deref() == Some("code") {
+            (pair::SecretKind::Code, keystore::CODE, "code_secret")
+        } else {
+            (pair::SecretKind::Master, keystore::MASTER, "master")
+        };
+        let (hex, _) = self
+            .load_secret(account, meta_key)?
+            .ok_or("同期の鍵が見つかりません")?;
+        let secret = Zeroizing::new(crypto::parse_master(&hex)?);
+        if kind.keys(&secret).group_id != keys.group_id {
+            return Err("同期の鍵がこの端末のグループと一致しません".into());
+        }
+        Ok(pair::Secret {
+            kind,
+            secret,
+            fingerprint: keys.fingerprint(),
+        })
+    }
+
+    fn take_pending(&self, req_id: &str) -> Result<pair::Pending, String> {
+        let st = lock(&self.pair);
+        let p = st
+            .inbox
+            .pending
+            .iter()
+            .find(|p| p.request.req_hex() == req_id)
+            .cloned()
+            .ok_or("このリクエストはもうありません")?;
+        if store::now_ms() - p.request.created_at >= pair::TTL_MS {
+            return Err("このリクエストは期限切れです".into());
+        }
+        Ok(p)
+    }
+
+    fn mark_handled(&self, req_id: &str) {
+        {
+            let mut st = lock(&self.pair);
+            st.inbox.handled.insert(req_id.to_string());
+            st.inbox.pending.retain(|p| p.request.req_hex() != req_id);
+        }
+        fire(&self.on_pair);
+    }
+
+    /// Approve another device's request: seal this group's secret to it.
+    pub async fn pair_approve(&self, req_id: &str) -> Result<(), String> {
+        let p = self.take_pending(req_id)?;
+        let secret = self.group_secret()?;
+        let api = self.drive_api()?;
+        let now = store::now_ms();
+        on_drive!(&api, |a| pair::post_response(a, &p.request, &secret, now)
+            .await)?;
+        self.mark_handled(req_id);
+        Ok(())
+    }
+
+    /// Reject a request: its file is deleted (the device sees it is gone).
+    pub async fn pair_reject(&self, req_id: &str) -> Result<(), String> {
+        let p = lock(&self.pair)
+            .inbox
+            .pending
+            .iter()
+            .find(|p| p.request.req_hex() == req_id)
+            .cloned()
+            .ok_or("このリクエストはもうありません")?;
+        let api = self.drive_api()?;
+        on_drive!(&api, |a| pair::delete_file(a, &p.file_id).await)?;
+        self.mark_handled(req_id);
+        Ok(())
     }
 
     /// A new sign-in; cancels one still waiting. Resolves when cancelled.
@@ -287,6 +747,23 @@ impl SyncHandle {
             .ok()
             .flatten()
             .is_some_and(|v| v == "1");
+        drop(conn);
+        let now = store::now_ms();
+        let st = lock(&self.pair);
+        s.pair_join.clone_from(&st.join);
+        s.pair_requests = st
+            .inbox
+            .pending
+            .iter()
+            .filter(|p| now - p.request.created_at < pair::TTL_MS)
+            .map(|p| PairRequestView {
+                req_id: p.request.req_hex(),
+                device_label: p.request.label.clone(),
+                check_code: p.request.check_code(),
+                created_at: p.request.created_at,
+                expires_at: p.request.created_at + pair::TTL_MS,
+            })
+            .collect();
         s
     }
 
@@ -338,36 +815,62 @@ impl SyncHandle {
 
     /// Join the group of a sync code (a new one, or one pasted from another
     /// device). The secret goes to the keychain (never the DB where there is
-    /// one); a legacy passphrase key is dropped. Switching to a different
-    /// group resets the merge state for the new group. Returns the fingerprint.
+    /// one); a passphrase key is dropped. Switching to a different group
+    /// resets the merge state for the new group. Returns the fingerprint.
     pub fn set_code(&self, secret: &crypto::CodeSecret) -> Result<String, String> {
+        self.set_key(pair::SecretKind::Code, secret)
+    }
+
+    /// Join the group of a master key: derived from a passphrase, or received
+    /// from a device that uses one. Same storage rules as `set_code`.
+    pub fn set_master(&self, master: &crypto::Master) -> Result<String, String> {
+        self.set_key(pair::SecretKind::Master, master)
+    }
+
+    fn set_key(&self, kind: pair::SecretKind, secret: &[u8; 32]) -> Result<String, String> {
         // Running transports belong to the previous group.
         self.stop();
-        let keys = Keys::from_master(&crypto::code_master(secret));
+        let keys = kind.keys(secret);
+        let (account, meta_key, other_account, other_meta, kind_name) = match kind {
+            pair::SecretKind::Code => (
+                keystore::CODE,
+                "code_secret",
+                keystore::MASTER,
+                "master",
+                "code",
+            ),
+            pair::SecretKind::Master => (
+                keystore::MASTER,
+                "master",
+                keystore::CODE,
+                "code_secret",
+                "passphrase",
+            ),
+        };
         let hex_secret = Zeroizing::new(hex::encode(secret));
-        let in_keychain = self.secrets.save(keystore::CODE, &hex_secret)?;
-        let kind = if in_keychain { "keychain" } else { "local" };
+        let in_keychain = self.secrets.save(account, &hex_secret)?;
+        let place = if in_keychain { "keychain" } else { "local" };
         {
             let conn = lock(&self.db);
             let res = if in_keychain {
-                store::del_meta(&conn, "code_secret")
+                store::del_meta(&conn, meta_key)
             } else {
                 // TODO: plaintext fallback (platforms without a supported OS keychain;
                 // only Linux dev builds, where the history key is a plaintext file too).
-                store::set_meta(&conn, "code_secret", &hex_secret)
+                store::set_meta(&conn, meta_key, &hex_secret)
             };
-            res.and_then(|_| store::del_meta(&conn, "master"))
+            res.and_then(|_| store::del_meta(&conn, other_meta))
                 .and_then(|_| store::set_group(&conn, &keys.group_id))
                 .and_then(|_| store::set_meta(&conn, "fingerprint", &keys.fingerprint()))
-                .and_then(|_| store::set_meta(&conn, "key_store", kind))
-                .and_then(|_| store::set_meta(&conn, "key_kind", "code"))
+                .and_then(|_| store::set_meta(&conn, "key_store", place))
+                .and_then(|_| store::set_meta(&conn, "key_kind", kind_name))
                 .map_err(|e| e.to_string())?;
         }
-        if let Err(e) = self.secrets.delete(keystore::MASTER) {
-            eprintln!("pastetense: sync: legacy key not removed: {e}");
+        if let Err(e) = self.secrets.delete(other_account) {
+            eprintln!("pastetense: sync: previous key not removed: {e}");
         }
         let fp = keys.fingerprint();
-        *lock(&self.keys) = Some((keys, kind));
+        *lock(&self.keys) = Some((keys, place));
         Ok(fp)
     }
 
@@ -388,6 +891,11 @@ impl SyncHandle {
     fn stop(&self) {
         for t in lock(&self.tasks).drain(..) {
             t.abort();
+        }
+        // The inbox stopped with them: offer nothing it can no longer answer.
+        let had = !std::mem::take(&mut lock(&self.pair).inbox.pending).is_empty();
+        if had {
+            fire(&self.on_pair);
         }
     }
 
@@ -418,6 +926,7 @@ impl SyncHandle {
     /// (Re)start sync for `cfg`. Cheap to call when nothing changed.
     pub fn restart(&self, cfg: &SyncConfig) {
         self.stop();
+        lock(&self.last_cfg).clone_from(cfg);
         let mut status = SyncStatus {
             mode: cfg.mode,
             ..Default::default()
@@ -457,7 +966,7 @@ impl SyncHandle {
         }
         let Some((keys, _)) = self.load_keys()? else {
             store::set_emitting(&lock(&self.db), false).map_err(err)?;
-            return Err("同期コードが未設定です".into());
+            return Err("同期が未設定です".into());
         };
 
         let (device, snapshot) = {
@@ -546,11 +1055,17 @@ impl SyncHandle {
                 ckpt,
                 opts: self.drive_opts,
                 snapshot,
+                pair_hint: self.pair_hint.clone(),
             };
-            tasks.push(match api {
-                AnyDrive::Google(api) => new.spawn(api),
-                #[cfg(test)]
-                AnyDrive::Fake(api) => new.spawn(api),
+            let inbox = InboxStart {
+                state: self.pair.clone(),
+                hint: self.pair_hint.clone(),
+                on_pair: self.on_pair.clone(),
+                opts: self.pair_opts,
+            };
+            on_drive!(api, |api| {
+                tasks.push(inbox.spawn(api.clone()));
+                tasks.push(new.spawn(api));
             });
         }
         if let Some(t) = relay {
@@ -586,19 +1101,6 @@ impl SyncHandle {
         let http = Arc::new(http::ReqwestHttp::new()?);
         Ok(AnyDrive::Google(GoogleDrive::new(http, client, auth)))
     }
-
-    #[cfg(test)]
-    fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
-        self.secrets = secrets;
-        self
-    }
-
-    #[cfg(test)]
-    fn with_fake_drive(mut self, drive: gdrive::fake::FakeDrive, opts: gdrive::Options) -> Self {
-        self.fake_drive = Some(drive);
-        self.drive_opts = opts;
-        self
-    }
 }
 
 struct DriveStart<'a> {
@@ -609,6 +1111,26 @@ struct DriveStart<'a> {
     ckpt: Option<String>,
     opts: gdrive::Options,
     snapshot: Option<(u64, u64)>,
+    pair_hint: Arc<Notify>,
+}
+
+struct InboxStart {
+    state: Arc<Mutex<PairState>>,
+    hint: Arc<Notify>,
+    on_pair: OnPair,
+    opts: pair::Options,
+}
+
+impl InboxStart {
+    fn spawn<A: DriveApi + Sync>(self, api: A) -> JoinHandle<()> {
+        tauri::async_runtime::spawn(run_inbox(
+            api,
+            self.state,
+            self.hint,
+            self.on_pair,
+            self.opts,
+        ))
+    }
 }
 
 impl DriveStart<'_> {
@@ -620,7 +1142,8 @@ impl DriveStart<'_> {
             self.seen,
             self.ckpt,
             self.opts,
-        );
+        )
+        .with_pair_hint(self.pair_hint);
         t.snapshot_queued(self.snapshot);
         tauri::async_runtime::spawn(drive(self.ctx, t))
     }
@@ -630,12 +1153,6 @@ enum AnyDrive {
     Google(GoogleDrive<http::ReqwestHttp>),
     #[cfg(test)]
     Fake(gdrive::fake::FakeDrive),
-}
-
-impl Drop for SyncHandle {
-    fn drop(&mut self) {
-        self.stop();
-    }
 }
 
 impl Ctx {
@@ -913,6 +1430,8 @@ mod tests {
 
     use super::*;
     use crate::db::{list, open_in_memory, save, toggle_pin};
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine as _;
     use crypto::keystore::{MemKeychain, NoKeychain};
     use gdrive::fake::FakeDrive;
 
@@ -1717,7 +2236,7 @@ mod tests {
     fn legacy_passphrase_devices_keep_syncing() {
         let drive = FakeDrive::default();
         let cfg = drive_cfg();
-        let master = crypto::legacy_passphrase_master("correct horse battery").unwrap();
+        let master = crypto::passphrase_master("correct horse battery").unwrap();
         // One stored as on macOS / Windows (keychain), one as on Linux (DB).
         let a = Device::legacy_in_keychain(&master, &cfg, &drive);
         let b = Device::new(&master, &cfg, &drive);
@@ -1875,8 +2394,438 @@ mod tests {
     fn not_set_up_reports_a_missing_code() {
         let a = Device::bare(&drive_cfg(), &FakeDrive::default(), fast(), false);
         let st = a.sync.status();
-        assert_eq!(st.error.as_deref(), Some("同期コードが未設定です"));
+        assert_eq!(st.error.as_deref(), Some("同期が未設定です"));
         assert_eq!((st.fingerprint, st.key_kind), (None, None));
         assert!(a.sync.code().is_err());
+    }
+
+    // ------------------------------------------------------------ device linking
+
+    fn block<F: std::future::Future>(f: F) -> F::Output {
+        tauri::async_runtime::block_on(f)
+    }
+
+    fn pair_files(drive: &FakeDrive) -> Vec<(gdrive::FileMeta, Vec<u8>)> {
+        drive
+            .files()
+            .into_iter()
+            .filter(|(m, _)| {
+                matches!(
+                    m.props.get("t").map(String::as_str),
+                    Some(pair::REQ_TYPE | pair::RESP_TYPE)
+                )
+            })
+            .collect()
+    }
+
+    fn join_state(d: &Device) -> Option<&'static str> {
+        d.sync.status().pair_join.map(|j| j.state)
+    }
+
+    /// B asks to join, A sees the request with the same check code. Returns
+    /// the request id.
+    fn request_and_see(a: &Device, b: &Device) -> String {
+        let waiting = block(b.sync.pair_start()).unwrap();
+        assert_eq!(waiting.state, "waiting");
+        let code = waiting.check_code.clone().unwrap();
+        wait_until("A offers B's request", || {
+            a.sync.status().pair_requests.len() == 1
+        });
+        let req = a.sync.status().pair_requests.remove(0);
+        assert_eq!(
+            req.check_code, code,
+            "both screens show the same check code"
+        );
+        assert!(!req.device_label.is_empty());
+        assert_eq!(req.expires_at - req.created_at, pair::TTL_MS);
+        assert_eq!(a.sync.pair_pending_count(), 1);
+        // B does not offer its own request to itself.
+        assert!(b.sync.status().pair_requests.is_empty());
+        req.req_id
+    }
+
+    fn approve_and_join(a: &Device, b: &Device) {
+        let req = request_and_see(a, b);
+        block(a.sync.pair_approve(&req)).unwrap();
+        assert!(a.sync.status().pair_requests.is_empty(), "handled");
+        wait_until("B joined", || join_state(b) == Some("joined"));
+        let st = b.sync.status();
+        assert_eq!(
+            st.pair_join.unwrap().fingerprint,
+            a.sync.status().fingerprint
+        );
+        assert_eq!(st.fingerprint, a.sync.status().fingerprint);
+        wait_until("request and answer deleted", || {
+            pair_files(&a.sync_drive()).is_empty()
+        });
+        b.sync.pair_dismiss();
+        assert_eq!(join_state(b), None);
+    }
+
+    impl Device {
+        fn sync_drive(&self) -> FakeDrive {
+            self.sync.fake_drive.clone().unwrap()
+        }
+    }
+
+    #[test]
+    fn linking_a_device_to_a_code_group() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let secret = crypto::new_code_secret().unwrap();
+        let a = Device::with_code(&secret, &cfg, &drive);
+        a.copy("before B joined");
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        assert_eq!(b.sync.status().key_kind, None);
+        approve_and_join(&a, &b);
+        let st = b.sync.status();
+        assert_eq!(st.key_kind, Some("code"));
+        assert_eq!(st.key_store, Some("keychain"));
+        assert_eq!(
+            b.sync.code().unwrap(),
+            a.sync.code().unwrap(),
+            "same code, shown on B too"
+        );
+        assert!(b.keychain.load(crypto::keystore::CODE).unwrap().is_some());
+        wait_until("B caught up", || b.view() == a.view());
+        b.copy("from B");
+        wait_until("A gets B's copy", || {
+            a.view().len() == 2 && a.view() == b.view()
+        });
+    }
+
+    #[test]
+    fn linking_a_device_to_a_passphrase_group() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let master = [51u8; 32];
+        let a = Device::legacy_in_keychain(&master, &cfg, &drive);
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        approve_and_join(&a, &b);
+        let st = b.sync.status();
+        assert_eq!(st.key_kind, Some("passphrase"));
+        assert_eq!(
+            b.keychain.load(crypto::keystore::MASTER).unwrap(),
+            Some(hex::encode(master))
+        );
+        assert!(b.sync.code().is_err());
+        scenario(&a, &b);
+    }
+
+    #[test]
+    fn a_device_already_in_another_group_can_be_linked() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        let b = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        approve_and_join(&a, &b);
+        scenario(&a, &b);
+    }
+
+    #[test]
+    fn rejecting_a_request() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        let req = request_and_see(&a, &b);
+        block(a.sync.pair_reject(&req)).unwrap();
+        wait_until("B sees the rejection", || {
+            join_state(&b) == Some("rejected")
+        });
+        assert!(pair_files(&drive).is_empty());
+        let st = b.sync.status();
+        assert_eq!((st.fingerprint, st.key_kind), (None, None));
+        assert!(b.keychain.0.lock().unwrap().is_empty(), "no key stored");
+        // Approving it afterwards fails: it is gone.
+        assert!(block(a.sync.pair_approve(&req)).is_err());
+    }
+
+    #[test]
+    fn cancelling_a_request_deletes_it() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        request_and_see(&a, &b);
+        block(b.sync.pair_cancel());
+        assert_eq!(join_state(&b), None);
+        assert!(pair_files(&drive).is_empty());
+        wait_until("A no longer offers it", || {
+            a.sync.status().pair_requests.is_empty()
+        });
+    }
+
+    #[test]
+    fn requests_expire_and_old_files_are_cleaned_up() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        // A new device whose request runs out quickly.
+        let mut handle = SyncHandle::new(
+            Arc::new(Mutex::new(open_in_memory().unwrap())),
+            Arc::new(|| {}),
+        )
+        .with_fake_drive(drive.clone(), fast())
+        .with_secrets(Arc::new(MemKeychain::default()));
+        handle.core_mut().pair_opts.join_ttl = Duration::from_millis(300);
+        handle.restart(&cfg);
+        let st = block(handle.pair_start()).unwrap();
+        assert!(st.expires_at.unwrap() - store::now_ms() <= 300);
+        wait_until("request expired", || {
+            handle.status().pair_join.map(|j| j.state) == Some("expired")
+        });
+        assert!(pair_files(&drive).is_empty(), "its request is deleted");
+
+        // Leftovers of other devices (older than 10 min + slack) are deleted by
+        // any device that looks; a slightly old one is no longer offered.
+        let now = store::now_ms();
+        let old = now - pair::TTL_MS - 2 * 60 * 1000;
+        let stale = now - pair::TTL_MS - 1000;
+        let j = pair::Joiner::new().unwrap();
+        let req = j.req_hex();
+        let props = |t: &str, c: i64| {
+            vec![
+                ("t", t.to_string()),
+                ("v", "1".to_string()),
+                ("r", req.clone()),
+                ("c", c.to_string()),
+            ]
+        };
+        block(drive.create(
+            &pair::req_name(&req),
+            &props(pair::REQ_TYPE, old),
+            j.request_body("old", old),
+        ))
+        .unwrap();
+        block(drive.create(
+            &pair::resp_name(&req),
+            &props(pair::RESP_TYPE, old),
+            b"{}".to_vec(),
+        ))
+        .unwrap();
+        let j2 = pair::Joiner::new().unwrap();
+        let req2 = j2.req_hex();
+        let stale_props = vec![
+            ("t", pair::REQ_TYPE.to_string()),
+            ("v", "1".to_string()),
+            ("r", req2.clone()),
+            ("c", stale.to_string()),
+        ];
+        block(drive.create(
+            &pair::req_name(&req2),
+            &stale_props,
+            j2.request_body("stale", stale),
+        ))
+        .unwrap();
+        // Malformed files are ignored (never offered).
+        let junk_id = "0123456789abcdef0123456789abcdef";
+        let junk_props = vec![
+            ("t", pair::REQ_TYPE.to_string()),
+            ("v", "1".to_string()),
+            ("r", junk_id.to_string()),
+            ("c", now.to_string()),
+        ];
+        block(drive.create(&pair::req_name(junk_id), &junk_props, b"not json".to_vec())).unwrap();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        wait_until("old files deleted", || {
+            let left: Vec<String> = pair_files(&drive)
+                .into_iter()
+                .filter_map(|(m, _)| m.props.get("r").cloned())
+                .collect();
+            !left.contains(&req) && left.contains(&req2)
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            a.sync.status().pair_requests.is_empty(),
+            "nothing valid to offer"
+        );
+    }
+
+    #[test]
+    fn forged_and_misdirected_answers_are_ignored() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        let c = Device::bare(&cfg, &drive, fast(), false);
+        block(b.sync.pair_start()).unwrap();
+        block(c.sync.pair_start()).unwrap();
+        wait_until("A offers both", || a.sync.status().pair_requests.len() == 2);
+        let b_req = lock(&b.sync.pair).join_req.clone().unwrap();
+        let c_req = lock(&c.sync.pair).join_req.clone().unwrap();
+        let props = |r: &str| {
+            vec![
+                ("t", pair::RESP_TYPE.to_string()),
+                ("v", "1".to_string()),
+                ("r", r.to_string()),
+                ("c", store::now_ms().to_string()),
+            ]
+        };
+        // Garbage, and a well-formed answer with a flipped ciphertext.
+        block(drive.create(
+            &pair::resp_name(&b_req),
+            &props(&b_req),
+            b"garbage".to_vec(),
+        ))
+        .unwrap();
+        // A approves C; its (valid) answer is copied under B's request id.
+        block(a.sync.pair_approve(&c_req)).unwrap();
+        let (_, c_answer) = pair_files(&drive)
+            .into_iter()
+            .find(|(m, _)| m.props["t"] == pair::RESP_TYPE && m.props["r"] == c_req)
+            .unwrap();
+        block(drive.create(&pair::resp_name(&b_req), &props(&b_req), c_answer.clone())).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&c_answer).unwrap();
+        v["req_id"] = b_req.clone().into();
+        block(drive.create(
+            &pair::resp_name(&b_req),
+            &props(&b_req),
+            serde_json::to_vec(&v).unwrap(),
+        ))
+        .unwrap();
+        wait_until("C joined", || join_state(&c) == Some("joined"));
+        wait_until("B ignored all three answers", || {
+            b.sync
+                .status()
+                .pair_join
+                .and_then(|j| j.message)
+                .is_some_and(|m| m.contains("3 件"))
+        });
+        assert_eq!(join_state(&b), Some("waiting"));
+        assert_eq!(b.sync.status().fingerprint, None);
+        assert!(b.keychain.0.lock().unwrap().is_empty());
+        // The real approval still works.
+        block(a.sync.pair_approve(&b_req)).unwrap();
+        wait_until("B joined", || join_state(&b) == Some("joined"));
+        assert_eq!(b.sync.status().fingerprint, a.sync.status().fingerprint);
+        wait_until("all pairing files gone", || pair_files(&drive).is_empty());
+    }
+
+    #[test]
+    fn linking_never_writes_the_secret_to_the_database_or_drive() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let secret = crypto::new_code_secret().unwrap();
+        let a = Device::with_code(&secret, &cfg, &drive);
+        let dir = tempfile::tempdir().unwrap();
+        let db: Db = Arc::new(Mutex::new(
+            crate::db::open_unencrypted(&dir.path().join("history.sqlite3")).unwrap(),
+        ));
+        {
+            let conn = lock(&db);
+            let mut settings = db::load_settings(&conn).unwrap();
+            settings.sync_mode = cfg.mode;
+            db::save_settings(&conn, &settings).unwrap();
+            save(&conn, "hello", 1).unwrap();
+        }
+        let keychain = Arc::new(MemKeychain::default());
+        let b = SyncHandle::new(db.clone(), Arc::new(|| {}))
+            .with_fake_drive(drive.clone(), fast())
+            .with_secrets(keychain.clone());
+        b.restart(&cfg);
+        let waiting = block(b.pair_start()).unwrap();
+        wait_until("A offers it", || a.sync.status().pair_requests.len() == 1);
+        let req = a.sync.status().pair_requests.remove(0);
+        assert_eq!(Some(req.check_code), waiting.check_code);
+        let mut drive_bytes = Vec::new();
+        for (_, body) in pair_files(&drive) {
+            drive_bytes.extend(body);
+        }
+        block(a.sync.pair_approve(&req.req_id)).unwrap();
+        for (_, body) in pair_files(&drive) {
+            drive_bytes.extend(body);
+        }
+        wait_until("B joined and pushed", || {
+            let st = b.status();
+            st.pair_join.is_some_and(|j| j.state == "joined")
+                && st.pending == 0
+                && st
+                    .transports
+                    .first()
+                    .is_some_and(|t| t.last_sync_at.is_some())
+        });
+        assert_eq!(b.status().key_store, Some("keychain"));
+        b.stop();
+        lock(&db)
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let mut bytes = Vec::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            bytes.extend(std::fs::read(entry.unwrap().path()).unwrap());
+        }
+        assert!(
+            bytes.windows(5).any(|w| w == b"hello"),
+            "the scan sees the plain DB"
+        );
+        let master = crypto::code_master(&secret);
+        let code = crypto::format_code(&secret);
+        let needles: Vec<(&str, Vec<u8>)> = vec![
+            ("secret", secret.to_vec()),
+            ("secret hex", hex::encode(secret).into_bytes()),
+            ("secret base64", B64.encode(secret).into_bytes()),
+            ("code body", code.replace('-', "").into_bytes()),
+            ("master", master.to_vec()),
+            ("master hex", hex::encode(master).into_bytes()),
+        ];
+        for (what, needle) in &needles {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_slice()),
+                "{what} found in the database files"
+            );
+            assert!(
+                !drive_bytes
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_slice()),
+                "{what} found in a pairing file"
+            );
+        }
+        assert!(!drive_bytes.is_empty());
+    }
+
+    #[test]
+    fn wiping_drive_also_removes_pairing_files() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &cfg, &drive);
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        request_and_see(&a, &b);
+        assert_eq!(pair_files(&drive).len(), 1);
+        block(a.sync.wipe_drive(&cfg)).unwrap();
+        assert!(pair_files(&drive).is_empty());
+        wait_until("B learns its request is gone", || {
+            join_state(&b) == Some("rejected")
+        });
+    }
+
+    #[test]
+    fn a_passphrase_joins_an_existing_passphrase_group() {
+        let drive = FakeDrive::default();
+        let cfg = drive_cfg();
+        // Set up before 0.1.4 with this passphrase.
+        let a = Device::legacy_in_keychain(
+            &crypto::passphrase_master("correct horse battery").unwrap(),
+            &cfg,
+            &drive,
+        );
+        // Typed on a new device today (spaces around it are ignored).
+        let b = Device::bare(&cfg, &drive, fast(), false);
+        let master = crypto::passphrase_master("  correct horse battery ").unwrap();
+        let fp = b.sync.set_master(&master).unwrap();
+        b.sync.restart(&cfg);
+        assert_eq!(Some(fp), a.sync.status().fingerprint);
+        assert_eq!(b.sync.status().key_kind, Some("passphrase"));
+        scenario(&a, &b);
+        assert!(crypto::passphrase_master("short").is_err());
+    }
+
+    #[test]
+    fn switching_from_a_code_to_a_passphrase_drops_the_code() {
+        let drive = FakeDrive::default();
+        let a = Device::with_code(&crypto::new_code_secret().unwrap(), &drive_cfg(), &drive);
+        a.sync.set_master(&[61u8; 32]).unwrap();
+        assert_eq!(a.keychain.load(crypto::keystore::CODE).unwrap(), None);
+        assert!(a.sync.code().is_err());
+        a.sync.restart(&drive_cfg());
+        assert_eq!(a.sync.status().key_kind, Some("passphrase"));
     }
 }

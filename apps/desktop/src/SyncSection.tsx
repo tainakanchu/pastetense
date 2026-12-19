@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, type Settings, type SyncMode, type SyncStatus } from "./lib/api";
+import { api, events, type Settings, type SyncMode, type SyncStatus } from "./lib/api";
 import { syncStatusLine, syncStatusTone } from "./lib/format";
+import { PairRequests } from "./PairRequests";
 
 interface Props {
   settings: Settings;
@@ -14,11 +15,23 @@ const MODES: { value: SyncMode; label: string; drive: boolean }[] = [
   { value: "gdrive+relay", label: "Drive+リレー", drive: true },
 ];
 
+/** Same normalisation as the backend's `looks_like_code`. */
+const looksLikeCode = (s: string) => /^ptsc/i.test(s.replace(/[\s\-‐−ー]/g, ""));
+const PASSPHRASE_MIN = 10;
+
+/** `m:ss` left until `until` (epoch ms). */
+function left(until: number, now: number): string {
+  const s = Math.max(0, Math.ceil((until - now) / 1000));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+}
+
+type KeyPanel = "none" | "choose" | "start" | "passphrase" | "enter";
+
 /** Sync settings (experimental). Same grouped-row design as the rest of settings. */
 export function SyncSection({ settings, save }: Props) {
   const [status, setStatus] = useState<SyncStatus | null>(null);
-  /** The key area: nothing extra, choosing "new / enter", or entering a code. */
-  const [keyPanel, setKeyPanel] = useState<"none" | "choose" | "enter">("none");
+  /** The key area: nothing extra, the three ways in, or one of them open. */
+  const [keyPanel, setKeyPanel] = useState<KeyPanel>("none");
   const [entry, setEntry] = useState("");
   /** The sync code while shown (hidden by default; dropped with the view). */
   const [shownCode, setShownCode] = useState<string | null>(null);
@@ -29,8 +42,11 @@ export function SyncSection({ settings, save }: Props) {
   // Two-step confirm (as "clear history"): native confirm() would hide the panel.
   const [confirmWipe, setConfirmWipe] = useState(false);
   const [wiping, setWiping] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => setRelayUrl(settings.syncRelayUrl), [settings.syncRelayUrl]);
+
+  const refreshStatus = async () => setStatus(await api.syncStatus().catch(() => null));
 
   useEffect(() => {
     let alive = true;
@@ -40,25 +56,33 @@ export function SyncSection({ settings, save }: Props) {
         .then((s) => alive && setStatus(s))
         .catch(() => {});
     void refresh();
+    void api.syncPairRefresh().catch(() => {});
     const timer = setInterval(refresh, 2000);
+    const unlisten = events.onSyncPairChanged(() => void refresh());
     return () => {
       alive = false;
       clearInterval(timer);
+      void unlisten.then((un) => un());
     };
   }, []);
 
-  const refreshStatus = async () => setStatus(await api.syncStatus().catch(() => null));
+  const join = status?.pairJoin ?? null;
+  const waiting = join?.state === "waiting";
+  // The countdown while waiting for approval.
+  useEffect(() => {
+    if (!waiting) return;
+    const t = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(t);
+  }, [waiting]);
 
-  const createCode = async () => {
+  const run = async (what: () => Promise<string | null>) => {
     setBusy(true);
     setMessage(null);
     try {
-      const made = await api.syncCreateCode();
-      setShownCode(made.code);
+      const done = await what();
+      setEntry("");
       setKeyPanel("none");
-      setMessage(
-        `新しい同期コードを作りました（グループ ${made.fingerprint}）。ほかの端末の「同期コードを入力」に貼り付けてください`,
-      );
+      setMessage(done);
     } catch (e) {
       setMessage(String(e));
     } finally {
@@ -67,21 +91,51 @@ export function SyncSection({ settings, save }: Props) {
     }
   };
 
-  const joinCode = async () => {
+  const createCode = () =>
+    run(async () => {
+      const made = await api.syncCreateCode();
+      setShownCode(null);
+      return `新しいグループ ${made.fingerprint} を作りました。ほかの端末で「他の端末から参加」を選び、この端末で許可してください`;
+    });
+
+  const setPassphrase = () =>
+    run(async () => {
+      const fp = await api.syncSetPassphrase(entry);
+      setShownCode(null);
+      return `合言葉のグループ ${fp} で同期します。ほかの端末でも同じ合言葉を入力するか、この端末から参加を許可してください`;
+    });
+
+  const joinEntry = () =>
+    run(async () => {
+      const r = await api.syncJoin(entry);
+      setShownCode(null);
+      return `${r.kind === "code" ? "同期コード" : "合言葉"}のグループ ${r.fingerprint} に参加しました。ほかの端末と同じ表示か確認してください`;
+    });
+
+  const startPair = async () => {
     setBusy(true);
     setMessage(null);
     try {
-      const fp = await api.syncJoinCode(entry);
-      setEntry("");
-      setShownCode(null);
+      await api.syncPairStart();
       setKeyPanel("none");
-      setMessage(`グループ ${fp} に参加しました。ほかの端末と同じ表示か確認してください`);
+      setNow(Date.now());
     } catch (e) {
       setMessage(String(e));
     } finally {
       setBusy(false);
       await refreshStatus();
     }
+  };
+
+  const cancelPair = async () => {
+    await api.syncPairCancel().catch(() => {});
+    await refreshStatus();
+  };
+
+  const dismissPair = async () => {
+    await api.syncPairDismiss().catch(() => {});
+    setKeyPanel("none");
+    await refreshStatus();
   };
 
   const toggleShown = async () => {
@@ -152,11 +206,22 @@ export function SyncSection({ settings, save }: Props) {
   const driveAvailable = status?.driveAvailable ?? true;
   const loggedIn = Boolean(status?.driveLoggedIn);
   const keyKind = status?.fingerprint ? status.keyKind : null;
-  // Not set up: the two choices are always offered.
-  const panel = keyKind === null && status !== null && keyPanel === "none" ? "choose" : keyPanel;
-  const entryChars = entry.replace(/[\s\-‐−ー]/g, "").length;
+  const canPair = showDrive && driveAvailable && loggedIn;
+  // Not set up: the ways in are always offered (unless a join is under way).
+  const panel: KeyPanel = keyKind === null && status !== null && keyPanel === "none" && !join ? "choose" : keyPanel;
+  const entryTrimmed = entry.trim();
+  const entryIsCode = looksLikeCode(entry);
+  const entryReady = entryIsCode
+    ? entry.replace(/[\s\-‐−ー]/g, "").length >= 56
+    : [...entryTrimmed].length >= PASSPHRASE_MIN;
+  const passphraseReady = [...entryTrimmed].length >= PASSPHRASE_MIN;
   const tone = syncStatusTone(status);
   const line = syncStatusLine(status);
+  const requests = status?.pairRequests ?? [];
+  const back = () => {
+    setEntry("");
+    setKeyPanel(keyKind === null ? "none" : "choose");
+  };
 
   return (
     <section className="group-block" aria-labelledby="sync-title">
@@ -165,6 +230,17 @@ export function SyncSection({ settings, save }: Props) {
         <span className="tag">実験的</span>
       </h2>
       <div className="group">
+        {requests.length > 0 && (
+          <PairRequests
+            variant="settings"
+            requests={requests}
+            onDone={(m) => {
+              if (m) setMessage(m);
+              void refreshStatus();
+            }}
+          />
+        )}
+
         <div className="field">
           <span id="sync-mode-label">
             方式
@@ -237,22 +313,22 @@ export function SyncSection({ settings, save }: Props) {
 
         <div className="field">
           <span>
-            同期コード
+            同期グループ
             <span className="field-hint">
               {keyKind === null ? (
-                "最初の端末で作り、ほかの端末には同じコードを入力します"
+                "この端末はまだ同期していません"
               ) : (
                 <>
-                  {keyKind === "passphrase" && "旧方式（パスフレーズ）で同期中・"}
+                  {keyKind === "passphrase" ? "合言葉で同期中・" : ""}
                   グループ <code className="fingerprint">{status?.fingerprint}</code>
                   {status?.keyStore === "local" && "・鍵はローカル保存"}
                 </>
               )}
             </span>
           </span>
-          {keyKind !== null && (
+          {keyKind !== null && !join && (
             <span className="field-control">
-              {keyKind === "code" && (
+              {keyKind === "code" && panel === "none" && (
                 <button className="button" aria-expanded={shownCode !== null} onClick={() => void toggleShown()}>
                   {shownCode !== null ? "隠す" : "同期コードを表示"}
                 </button>
@@ -261,9 +337,12 @@ export function SyncSection({ settings, save }: Props) {
                 className="button"
                 aria-expanded={panel !== "none"}
                 disabled={busy}
-                onClick={() => setKeyPanel(panel === "none" ? "choose" : "none")}
+                onClick={() => {
+                  setEntry("");
+                  setKeyPanel(panel === "none" ? "choose" : "none");
+                }}
               >
-                {panel !== "none" ? "キャンセル" : keyKind === "passphrase" ? "同期コードに切り替え" : "別のコードに変更"}
+                {panel !== "none" ? "キャンセル" : "変更…"}
               </button>
             </span>
           )}
@@ -280,62 +359,174 @@ export function SyncSection({ settings, save }: Props) {
               </button>
             </span>
             <span className="field-hint phrases">
-              ほかの端末の「同期コードを入力」に貼り付けます。コピーしても履歴には残りません。このコードを知っている人は同期の中身を読めます
+              ほかの端末の「コードや合言葉を入力」に貼り付けても参加できます。コピーしても履歴には残りません。このコードを知っている人は同期の中身を読めます
             </span>
           </div>
         )}
 
-        {panel === "choose" && (
+        {join && (
+          <div className="field stack attached pair-join" role="status" aria-live="polite">
+            {join.state === "waiting" ? (
+              <>
+                <span className="pair-join-head">
+                  <span className="spinner" aria-hidden="true" />
+                  <span>
+                    同期中の端末で「許可」を押してください
+                    <span className="field-hint phrases">
+                      同じ Google アカウントでログインしている端末に、参加リクエストが表示されます（残り{" "}
+                      {left(join.expiresAt ?? now, now)}）
+                    </span>
+                  </span>
+                </span>
+                <span className="check-code-box">
+                  <span className="check-code-label">確認コード</span>
+                  <code className="check-code big">{join.checkCode}</code>
+                  <span className="field-hint phrases">あちらの画面と同じなら許可して大丈夫です（確認は任意）</span>
+                </span>
+                {join.message && <span className="field-hint">{join.message}</span>}
+                <span className="field-control wide">
+                  <button className="button" onClick={() => void cancelPair()}>
+                    キャンセル
+                  </button>
+                </span>
+              </>
+            ) : join.state === "joined" ? (
+              <>
+                <span className="pair-join-head">
+                  <span className="pair-done" aria-hidden="true">
+                    ✓
+                  </span>
+                  <span>
+                    参加しました
+                    <span className="field-hint">
+                      グループ <code className="fingerprint">{join.fingerprint}</code>・履歴の同期を始めました
+                    </span>
+                  </span>
+                </span>
+                <span className="field-control wide">
+                  <button className="button" onClick={() => void dismissPair()}>
+                    閉じる
+                  </button>
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="pair-join-head">
+                  <span>
+                    {join.state === "expired"
+                      ? "時間切れになりました"
+                      : join.state === "rejected"
+                        ? "参加できませんでした"
+                        : "参加できませんでした"}
+                    <span className="field-hint phrases">{join.message}</span>
+                  </span>
+                </span>
+                <span className="field-control wide">
+                  <button className="button primary" disabled={busy} onClick={() => void startPair()}>
+                    もう一度
+                  </button>
+                  <button className="button" disabled={busy} onClick={() => void dismissPair()}>
+                    閉じる
+                  </button>
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+        {!join && panel === "choose" && (
           <div className="field stack attached">
             {keyKind !== null && (
-              <span className="field-hint phrases">
-                {keyKind === "passphrase"
-                  ? "新しいコードを作ると新しいグループになり、ほかの端末にもそのコードの入力が必要です。ほかの端末で切り替え済みなら、そのコードを入力してください"
-                  : "この端末は今のグループから抜けます。ほかの端末にも同じコードを入力してください"}
-              </span>
+              <span className="field-hint phrases">この端末は今のグループから抜けて、選んだグループに移ります</span>
             )}
+            <div className="choices" role="group" aria-label="同期の始め方">
+              <button className="choice primary" disabled={busy || !canPair} onClick={() => void startPair()}>
+                <span className="choice-title">他の端末から参加</span>
+                <span className="choice-hint">
+                  {canPair
+                    ? "同期中の端末で許可するだけ。コードの入力はいりません"
+                    : "Drive にログインすると使えます（両方の端末で同じ Google アカウント）"}
+                </span>
+              </button>
+              <button className="choice" disabled={busy} onClick={() => setKeyPanel("start")}>
+                <span className="choice-title">
+                  {keyKind === "passphrase" ? "同期コードに切り替え" : "この端末で新しく始める"}
+                </span>
+                <span className="choice-hint">
+                  {keyKind === "passphrase" ? "新しいグループを作ります（任意）" : "最初の 1 台のとき"}
+                </span>
+              </button>
+              <button className="choice" disabled={busy} onClick={() => setKeyPanel("enter")}>
+                <span className="choice-title">コードや合言葉を入力</span>
+                <span className="choice-hint">同期コード（PTSC-…）か、決めておいた合言葉</span>
+              </button>
+            </div>
+          </div>
+        )}
+
+        {!join && panel === "start" && (
+          <div className="field stack attached">
+            <span className="field-hint phrases">
+              新しい同期グループを作ります。ほかの端末は「他の端末から参加」で、この端末から許可して追加できます
+            </span>
             <span className="field-control wide">
               <button className="button primary" disabled={busy} onClick={() => void createCode()}>
-                新しい同期コードを作る
+                始める
               </button>
-              <button className="button" disabled={busy} onClick={() => setKeyPanel("enter")}>
-                同期コードを入力
+              <button className="button" disabled={busy} onClick={() => setKeyPanel("passphrase")}>
+                自分で合言葉を決める
+              </button>
+              <span className="grow" />
+              <button className="button" disabled={busy} onClick={back}>
+                戻る
               </button>
             </span>
           </div>
         )}
 
-        {panel === "enter" && (
+        {!join && (panel === "passphrase" || panel === "enter") && (
           <div className="field stack attached">
-            <span className="field-hint phrases">ほかの端末で「同期コードを表示」したコードを貼り付けます</span>
+            <span className="field-hint phrases">
+              {panel === "passphrase"
+                ? `${PASSPHRASE_MIN} 文字以上。ほかの端末で同じ合言葉を入力すると同じグループになります。忘れないようにしてください`
+                : "ほかの端末の同期コード（PTSC-…）か、そのグループの合言葉を入力します"}
+            </span>
             <span className="field-control wide">
               <input
-                aria-label="同期コード"
-                className="text-input mono grow"
+                aria-label={panel === "passphrase" ? "合言葉" : "同期コードまたは合言葉"}
+                className={panel === "enter" && entryIsCode ? "text-input mono grow" : "text-input grow"}
                 value={entry}
                 autoFocus
                 autoComplete="off"
                 spellCheck={false}
-                placeholder="PTSC-XXXX-XXXX-…"
+                placeholder={panel === "passphrase" ? "合言葉（10 文字以上）" : "PTSC-XXXX-… または合言葉"}
                 onChange={(e) => setEntry(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !busy && entryChars >= 56) void joinCode();
+                  if (e.key !== "Enter" || busy) return;
+                  if (panel === "passphrase" && passphraseReady) void setPassphrase();
+                  if (panel === "enter" && entryReady) void joinEntry();
                 }}
               />
-              <button className="button primary" disabled={busy || entryChars < 56} onClick={() => void joinCode()}>
-                参加
-              </button>
               <button
-                className="button"
-                disabled={busy}
-                onClick={() => {
-                  setEntry("");
-                  setKeyPanel(keyKind === null ? "none" : "choose");
-                }}
+                className="button primary"
+                disabled={busy || !(panel === "passphrase" ? passphraseReady : entryReady)}
+                onClick={() => void (panel === "passphrase" ? setPassphrase() : joinEntry())}
               >
+                {busy ? "鍵を作成中…" : panel === "passphrase" ? "決定" : "参加"}
+              </button>
+              <button className="button" disabled={busy} onClick={() => setKeyPanel(panel === "passphrase" ? "start" : keyKind === null ? "none" : "choose")}>
                 戻る
               </button>
             </span>
+            {entryTrimmed !== "" && (
+              <span className="field-hint">
+                {panel === "enter" && entryIsCode
+                  ? "同期コードとして読みます"
+                  : [...entryTrimmed].length < PASSPHRASE_MIN
+                    ? `合言葉はあと ${PASSPHRASE_MIN - [...entryTrimmed].length} 文字以上`
+                    : "合言葉として使います"}
+              </span>
+            )}
           </div>
         )}
 

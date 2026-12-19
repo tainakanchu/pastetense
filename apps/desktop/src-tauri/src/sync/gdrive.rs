@@ -23,6 +23,10 @@
 //! devices = one blob), downloaded on demand, deleted only by its uploader.
 //! Batch readers ignore them (no `v`/`s`/`e`).
 //!
+//! Device linking (`pair.rs`): `v1.pair.req.<req_id>` / `v1.pair.resp.<req_id>`
+//! with `t=pairreq` / `t=pairresp`. Batch readers ignore them; a change to
+//! one wakes the pairing inbox (`pair_hint`).
+//!
 //! Wipe (`wipe`, "delete the sync data on Drive" in Settings): every file in
 //! `appDataFolder` is this app's, so it lists the whole folder (no query) and
 //! deletes everything, whatever the group or device.
@@ -180,6 +184,19 @@ pub struct GoogleDrive<H: Http> {
     auth: Arc<DriveAuth>,
     backoff_base: Duration,
     max_attempts: u32,
+}
+
+/// Shares the HTTP client and the tokens (the transport and the pairing inbox).
+impl<H: Http> Clone for GoogleDrive<H> {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            client: self.client,
+            auth: self.auth.clone(),
+            backoff_base: self.backoff_base,
+            max_attempts: self.max_attempts,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -661,6 +678,8 @@ pub struct GDriveTransport<A: DriveApi> {
     next_poll: Instant,
     empty_polls: u32,
     err_backoff: Duration,
+    /// Woken when the changes feed shows a device-linking file.
+    pair_hint: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl<A: DriveApi> GDriveTransport<A> {
@@ -692,7 +711,14 @@ impl<A: DriveApi> GDriveTransport<A> {
             next_poll: Instant::now(),
             empty_polls: 0,
             err_backoff: opts.poll,
+            pair_hint: None,
         }
+    }
+
+    /// Wake `hint` when a pairing request / answer shows up in the changes feed.
+    pub fn with_pair_hint(mut self, hint: Arc<tokio::sync::Notify>) -> Self {
+        self.pair_hint = Some(hint);
+        self
     }
 
     fn sort(files: &mut [Batch]) {
@@ -756,6 +782,19 @@ impl<A: DriveApi> GDriveTransport<A> {
         let mut files = Vec::new();
         let new_token = loop {
             let page = self.api.changes(&token).await?;
+            let pairing = page
+                .changes
+                .iter()
+                .filter_map(|c| c.file.as_ref())
+                .any(|f| {
+                    matches!(
+                        f.props.get("t").map(String::as_str),
+                        Some(super::pair::REQ_TYPE | super::pair::RESP_TYPE)
+                    )
+                });
+            if let (true, Some(hint)) = (pairing, &self.pair_hint) {
+                hint.notify_one();
+            }
             files.extend(
                 page.changes
                     .iter()

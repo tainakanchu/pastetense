@@ -1,13 +1,14 @@
 //! End-to-end encryption for sync.
 //!
-//! sync code: 256 random bits made on the first device and pasted on the
-//! others (`format_code` / `parse_code`; no human-chosen passphrase)
-//! secret --HKDF-SHA256(salt "pastetense-sync-code-v1")--> master (32 bytes)
-//! master --HKDF-SHA256--> group_id (relay room / Drive file prefix), enc_key, room_auth
+//! Three ways to the same 32-byte master key:
+//! - sync code: 256 random bits made on the first device (`format_code` /
+//!   `parse_code`); master = HKDF-SHA256(salt "pastetense-sync-code-v1", secret)
+//! - passphrase chosen by the user (≥ 10 characters): master = Argon2id(passphrase,
+//!   fixed app salt), exactly as before 0.1.4, so passphrase groups keep working
+//! - device linking (`pair.rs`): an existing device sends its code secret or
+//!   its master to a new device, sealed to that device's ephemeral X25519 key
 //!
-//! Legacy (before 0.1.4): master = Argon2id(passphrase, fixed app salt). Such
-//! a master stays in the keychain and keeps syncing; it is never derived
-//! again (the passphrase can no longer be entered), only replaced by a code.
+//! master --HKDF-SHA256--> group_id (relay room / Drive file prefix), enc_key, room_auth
 //!
 //! Each op is sealed with XChaCha20-Poly1305 (random 24-byte nonce). The
 //! envelope's sender and sequence number are bound as associated data so a
@@ -46,7 +47,7 @@ pub type CodeSecret = [u8; 32];
 pub const CODE_PREFIX: &str = "PTSC";
 const CODE_DATA_CHARS: usize = 52;
 const CODE_CHECK_CHARS: usize = 4;
-const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+pub(crate) const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 /// A new random sync code secret (the first device of a group).
 pub fn new_code_secret() -> Result<CodeSecret, String> {
@@ -56,7 +57,7 @@ pub fn new_code_secret() -> Result<CodeSecret, String> {
 }
 
 /// Crockford base32 of `bytes`, most significant bit first, zero-padded to a whole character.
-fn base32(bytes: &[u8]) -> String {
+pub(crate) fn base32(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 8 / 5 + 1);
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes {
@@ -162,12 +163,23 @@ pub fn code_master(secret: &CodeSecret) -> Master {
     out
 }
 
+/// True when `input` is meant as a sync code (starts with `PTSC` once spaces
+/// and hyphens are dropped); anything else typed in the same box is a passphrase.
+pub fn looks_like_code(input: &str) -> bool {
+    let compact: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '‐' | '−' | 'ー'))
+        .take(CODE_PREFIX.len())
+        .collect();
+    compact.eq_ignore_ascii_case(CODE_PREFIX)
+}
+
 pub fn parse_secret(hex_secret: &str) -> Result<CodeSecret, String> {
     let bytes = hex::decode(hex_secret.trim()).map_err(|e| e.to_string())?;
     bytes.try_into().map_err(|_| "bad code length".to_string())
 }
 
-// ---------------------------------------------------------------- legacy passphrase
+// ---------------------------------------------------------------- keys
 
 #[derive(Clone)]
 pub struct Keys {
@@ -187,17 +199,22 @@ impl std::fmt::Debug for Keys {
     }
 }
 
-/// How a legacy (before 0.1.4) master was made from a passphrase: Argon2id,
-/// 64 MiB, 3 passes, 1 lane, fixed app salt. Only tests still derive one
-/// (passphrases can no longer be entered; stored legacy masters keep working).
-#[cfg(test)]
-pub fn legacy_passphrase_master(passphrase: &str) -> Result<Master, String> {
+/// Shortest passphrase accepted (characters, after trimming).
+pub const PASSPHRASE_MIN_CHARS: usize = 10;
+
+/// master = Argon2id(passphrase, fixed app salt): 64 MiB, 3 passes, 1 lane.
+/// The same derivation as before 0.1.4, so every device that types the same
+/// passphrase (old or new) lands in the same group. Slow on purpose (about a
+/// second in release builds): run it off the async workers.
+pub fn passphrase_master(passphrase: &str) -> Result<Master, String> {
     const ARGON_M_KIB: u32 = 64 * 1024;
     const ARGON_T: u32 = 3;
     const ARGON_P: u32 = 1;
     let passphrase = passphrase.trim();
-    if passphrase.chars().count() < 10 {
-        return Err("too short".into());
+    if passphrase.chars().count() < PASSPHRASE_MIN_CHARS {
+        return Err(format!(
+            "合言葉は {PASSPHRASE_MIN_CHARS} 文字以上にしてください"
+        ));
     }
     let params =
         argon2::Params::new(ARGON_M_KIB, ARGON_T, ARGON_P, Some(32)).map_err(|e| e.to_string())?;
@@ -348,7 +365,8 @@ impl Keys {
 /// Other platforms (Linux is dev-only): returns `None` / `false` and the
 /// caller falls back to storing it in the local SQLite file.
 pub mod keystore {
-    /// Legacy: the master derived from a passphrase (hex).
+    /// A master key (hex): derived from a passphrase, or received by device
+    /// linking from a device that uses one.
     pub const MASTER: &str = "sync-master-key";
     /// The sync code's secret (hex): kept so the code can be shown again.
     pub const CODE: &str = "sync-code-secret";
@@ -472,7 +490,7 @@ mod tests {
     use crate::sync::op::Hlc;
 
     fn keys(p: &str) -> Keys {
-        Keys::from_master(&legacy_passphrase_master(p).unwrap())
+        Keys::from_master(&passphrase_master(p).unwrap())
     }
 
     #[test]
@@ -485,7 +503,7 @@ mod tests {
         assert_ne!(a.group_id, c.group_id);
         assert_eq!(a.group_id.len(), 32);
         assert_ne!(a.room_auth_hex(), a.group_id);
-        assert!(legacy_passphrase_master("short").is_err());
+        assert!(passphrase_master("short").is_err());
     }
 
     #[test]
@@ -652,5 +670,18 @@ mod tests {
         let hex_passphrase = keys(&hex::encode(s));
         assert_ne!(a.group_id, hex_passphrase.group_id);
         assert_eq!(parse_secret(&hex::encode(s)).unwrap(), s);
+    }
+
+    #[test]
+    fn codes_and_passphrases_are_told_apart() {
+        let code = format_code(&secret(3));
+        assert!(looks_like_code(&code));
+        assert!(looks_like_code(&code.to_lowercase()));
+        assert!(looks_like_code(&format!(" {}", code.replace('-', " "))));
+        // A mistyped code is still a code (its checksum then fails), not a passphrase.
+        assert!(looks_like_code("PTSC-0000-1111"));
+        assert!(!looks_like_code("correct horse battery"));
+        assert!(!looks_like_code("PTS"));
+        assert!(!looks_like_code("合言葉はひらけごま"));
     }
 }

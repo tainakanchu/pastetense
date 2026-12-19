@@ -331,14 +331,92 @@ pub async fn sync_create_code(state: State<'_, AppState>) -> CmdResult<NewCode> 
     })
 }
 
-/// Join the group of a sync code made on another device. Returns the fingerprint.
+#[derive(Debug, Serialize)]
+pub struct Joined {
+    fingerprint: String,
+    /// "code" or "passphrase": what the input was taken as.
+    kind: &'static str,
+}
+
+/// Argon2id of a passphrase (about a second): off the async workers.
+async fn derive_passphrase(passphrase: String) -> CmdResult<zeroize::Zeroizing<[u8; 32]>> {
+    let passphrase = zeroize::Zeroizing::new(passphrase);
+    tauri::async_runtime::spawn_blocking(move || {
+        sync::crypto::passphrase_master(&passphrase).map(zeroize::Zeroizing::new)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// "コードや合言葉を入力": a sync code from another device (recognised by its
+/// `PTSC` prefix; a typo fails its checksum) or a passphrase (≥ 10 characters,
+/// the same derivation as before 0.1.4, so it joins existing passphrase groups).
 #[tauri::command]
-pub async fn sync_join_code(state: State<'_, AppState>, code: String) -> CmdResult<String> {
-    let code = zeroize::Zeroizing::new(code);
-    let secret = zeroize::Zeroizing::new(sync::crypto::parse_code(&code)?);
-    let fingerprint = state.sync.set_code(&secret)?;
+pub async fn sync_join(state: State<'_, AppState>, input: String) -> CmdResult<Joined> {
+    let input = zeroize::Zeroizing::new(input);
+    let joined = if sync::crypto::looks_like_code(&input) {
+        let secret = zeroize::Zeroizing::new(sync::crypto::parse_code(&input)?);
+        Joined {
+            fingerprint: state.sync.set_code(&secret)?,
+            kind: "code",
+        }
+    } else {
+        let master = derive_passphrase(input.to_string()).await?;
+        Joined {
+            fingerprint: state.sync.set_master(&master)?,
+            kind: "passphrase",
+        }
+    };
+    restart_sync(&state)?;
+    Ok(joined)
+}
+
+/// "自分で合言葉を決める": start (or join) the group of a passphrase the user
+/// chose. Returns the fingerprint.
+#[tauri::command]
+pub async fn sync_set_passphrase(
+    state: State<'_, AppState>,
+    passphrase: String,
+) -> CmdResult<String> {
+    let master = derive_passphrase(passphrase).await?;
+    let fingerprint = state.sync.set_master(&master)?;
     restart_sync(&state)?;
     Ok(fingerprint)
+}
+
+/// "他の端末から参加": ask the devices of the same Google account to let this
+/// one in. Returns the waiting state (with the check code).
+#[tauri::command]
+pub async fn sync_pair_start(state: State<'_, AppState>) -> CmdResult<sync::PairJoinStatus> {
+    state.sync.pair_start().await
+}
+
+#[tauri::command]
+pub async fn sync_pair_cancel(state: State<'_, AppState>) -> CmdResult<()> {
+    state.sync.pair_cancel().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn sync_pair_dismiss(state: State<'_, AppState>) {
+    state.sync.pair_dismiss();
+}
+
+/// Approve another device's request (never automatic).
+#[tauri::command]
+pub async fn sync_pair_approve(state: State<'_, AppState>, req_id: String) -> CmdResult<()> {
+    state.sync.pair_approve(&req_id).await
+}
+
+#[tauri::command]
+pub async fn sync_pair_reject(state: State<'_, AppState>, req_id: String) -> CmdResult<()> {
+    state.sync.pair_reject(&req_id).await
+}
+
+/// Look for requests now (the panel or Settings was opened).
+#[tauri::command]
+pub fn sync_pair_refresh(state: State<'_, AppState>) {
+    state.sync.pair_refresh();
 }
 
 /// The sync code of this device's group (shown on request in Settings).

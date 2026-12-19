@@ -89,3 +89,14 @@ export function ChevronDownIcon() {
     </svg>
   );
 }
+
+/** Two devices (a laptop and a phone-sized one): device linking. */
+export function LinkIcon() {
+  return (
+    <svg {...base} width={15} height={15} viewBox="0 0 16 16" strokeWidth={1.4}>
+      <rect x="1.5" y="3" width="9" height="6.5" rx="1.2" />
+      <path d="M0.8 11.5h10.4" />
+      <rect x="11.2" y="6" width="3.8" height="6.5" rx="0.9" />
+    </svg>
+  );
+}

@@ -40,6 +40,7 @@ export function syncAgo(thenMs: number, nowMs: number = Date.now()): string {
 export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now()): string {
   if (!s) return "";
   if (s.mode === "off") return "同期オフ";
+  if (s.error === NOT_SET_UP) return "同期グループを選ぶと始まります";
   if (s.error) return `エラー: ${s.error}`;
   const parts = s.transports.map((t) => {
     const label = TRANSPORT_LABEL[t.name];
@@ -52,6 +53,9 @@ export function syncStatusLine(s: SyncStatus | null, nowMs: number = Date.now())
   return parts.join(" / ");
 }
 
+/** Engine error of a device that has no sync key yet (an expected state, not a failure). */
+export const NOT_SET_UP = "同期が未設定です";
+
 /** Transport error meaning "not signed in yet" (an expected state, not a failure). */
 export const LOGIN_REQUIRED = "ログインが必要です";
 
@@ -60,6 +64,7 @@ export type SyncTone = "off" | "ok" | "idle" | "error";
 /** Colour of the status dot next to `syncStatusLine`. */
 export function syncStatusTone(s: SyncStatus | null): SyncTone {
   if (!s || s.mode === "off") return "off";
+  if (s.error === NOT_SET_UP) return "idle";
   if (s.error || s.transports.some((t) => t.error && t.error !== LOGIN_REQUIRED)) return "error";
   if (s.transports.length > 0 && s.transports.every((t) => t.connected)) return "ok";
   return "idle";

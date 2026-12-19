@@ -86,6 +86,14 @@ pub fn run() {
                 let _ = emitter.emit(watcher::HISTORY_CHANGED, ());
             });
             app.manage(AppState::new(conn, images, &settings, on_remote_change));
+            let pair_emitter = app.handle().clone();
+            app.state::<AppState>()
+                .sync
+                .set_on_pair(std::sync::Arc::new(move || {
+                    // Device linking changed: the panel / Settings refetch, the tray shows the count.
+                    let _ = pair_emitter.emit(sync::PAIR_CHANGED, ());
+                    tray::set_pair_requests(&pair_emitter);
+                }));
             app.state::<AppState>()
                 .sync
                 .restart(&sync::SyncConfig::from_settings(&settings));
@@ -147,7 +155,14 @@ pub fn run() {
             commands::recent_source_apps,
             commands::sync_status,
             commands::sync_create_code,
-            commands::sync_join_code,
+            commands::sync_join,
+            commands::sync_set_passphrase,
+            commands::sync_pair_start,
+            commands::sync_pair_cancel,
+            commands::sync_pair_dismiss,
+            commands::sync_pair_approve,
+            commands::sync_pair_reject,
+            commands::sync_pair_refresh,
             commands::sync_reveal_code,
             commands::sync_copy_code,
             commands::gdrive_login,

@@ -8,7 +8,10 @@
  *   settings variants: settings-relay (Drive+relay), settings-login (signed out), settings-nodrive,
  *                      settings-excluded (two excluded apps; "＋ 追加" lists recent apps),
  *                      settings-images (image sync on)
- *                      settings-nosync (no sync code yet), settings-legacy (still on a passphrase)
+ *                      settings-nosync (not set up yet), settings-legacy (on a passphrase)
+ *                      settings-pair-request (another device asks to join; Settings rows)
+ *   ?scenario=pair-request  the same request as the panel's top banner
+ *   &approve=ms / &expire=ms  "他の端末から参加" here is approved / runs out after that long
  *   ?scenario=excluded  one hole from an excluded app near the top
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
  *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__pastetenseMock

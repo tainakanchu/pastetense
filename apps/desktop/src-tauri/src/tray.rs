@@ -25,13 +25,15 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     let menu = Menu::with_items(app, &[&about, &sep_top, &open, &pause, &sep, &prefs, &quit])?;
 
     *lock(&app.state::<AppState>().pause_menu_item) = Some(pause);
+    let pair = MenuItem::with_id(app, "pair", "参加リクエスト", true, None::<&str>)?;
+    *lock(&app.state::<AppState>().pair_menu) = Some((menu.clone(), pair, false));
 
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(&version)
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
-            "open" => panel::show(app, "list"),
+            "open" | "pair" => panel::show(app, "list"),
             "pause" => settings::toggle_paused(app),
             "settings" => panel::show(app, "settings"),
             "quit" => app.exit(0),
@@ -52,6 +54,36 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     #[cfg(not(target_os = "macos"))]
     let _ = tray;
     Ok(())
+}
+
+/// Show "参加リクエスト（n）" at the top of the tray menu while other devices
+/// ask to join (opens the panel, whose banner asks the user); hide it at 0.
+pub fn set_pair_requests(app: &AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else {
+        return;
+    };
+    let n = state.sync.pair_pending_count();
+    let mut slot = lock(&state.pair_menu);
+    let Some((menu, item, shown)) = slot.as_mut() else {
+        return;
+    };
+    let res = if n > 0 {
+        let text = item.set_text(format!("参加リクエスト（{n}）"));
+        if *shown {
+            text
+        } else {
+            *shown = true;
+            text.and_then(|_| menu.insert(&*item, 2))
+        }
+    } else if *shown {
+        *shown = false;
+        menu.remove(&*item)
+    } else {
+        Ok(())
+    };
+    if let Err(e) = res {
+        eprintln!("pastetense: tray: {e}");
+    }
 }
 
 #[cfg(target_os = "macos")]

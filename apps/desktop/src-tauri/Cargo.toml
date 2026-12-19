@@ -48,10 +48,14 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = "2.5"
 # Held secrets (in memory only) are wiped when dropped.
 zeroize = "1.9"
+# Device linking: ephemeral X25519 key agreement (secrets wiped on drop).
+x25519-dalek = { version = "3.0.0", features = ["reusable_secrets", "getrandom"] }
+# A user-chosen passphrase ("自分で合言葉を決める") → master key (Argon2id, as before 0.1.4).
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue", "NSData", "NSNotification", "NSDistributedNotificationCenter", "NSOperation"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "NSString", "NSArray", "NSEnumerator", "NSDictionary", "NSObject", "NSValue", "NSData", "NSNotification", "NSDistributedNotificationCenter", "NSOperation", "NSProcessInfo"] }
 # Screen lock / sleep observers (clear held secrets).
 block2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSPasteboardItem", "NSBitmapImageRep", "NSImageRep", "NSRunningApplication", "NSWorkspace"] }
@@ -93,11 +97,8 @@ strip = true
 
 [dev-dependencies]
 tempfile = "3.27.0"
-# Legacy passphrase keys (before 0.1.4) in tests only: stored legacy keys keep
-# working, but no passphrase is ever derived at runtime any more.
-argon2 = { version = "0.6.0", default-features = false, features = ["alloc"] }
 
-# Argon2 (tests only); keep it fast in debug builds.
+# Argon2: keep passphrase derivation fast in debug builds and tests.
 [profile.dev.package.argon2]
 opt-level = 3
 [profile.dev.package.blake2]

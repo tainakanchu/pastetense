@@ -43,15 +43,20 @@ describe("syncStatusLine", () => {
     error: null,
     driveAvailable: true,
     driveLoggedIn: true,
+    pairJoin: null,
+    pairRequests: [],
   };
   it("handles off / missing status", () => {
     expect(syncStatusLine(null)).toBe("");
     expect(syncStatusLine({ ...base, mode: "off" })).toBe("同期オフ");
   });
   it("shows a global error first", () => {
-    expect(syncStatusLine({ ...base, error: "同期コードが未設定です" }, now)).toBe(
-      "エラー: 同期コードが未設定です",
-    );
+    expect(syncStatusLine({ ...base, error: "鍵を読めません" }, now)).toBe("エラー: 鍵を読めません");
+    expect(syncStatusTone({ ...base, error: "鍵を読めません" })).toBe("error");
+  });
+  it("treats a device without a key as not set up, not failed", () => {
+    expect(syncStatusLine({ ...base, error: "同期が未設定です" }, now)).toBe("同期グループを選ぶと始まります");
+    expect(syncStatusTone({ ...base, error: "同期が未設定です" })).toBe("idle");
   });
   it("summarizes each transport", () => {
     const s: SyncStatus = {
@@ -91,6 +96,8 @@ describe("syncStatusTone", () => {
     error: null,
     driveAvailable: true,
     driveLoggedIn: true,
+    pairJoin: null,
+    pairRequests: [],
   };
   it("maps states to tones", () => {
     expect(syncStatusTone(null)).toBe("off");

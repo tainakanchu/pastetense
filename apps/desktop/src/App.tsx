@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, events, type Entry, type Hole, type Item, type PanelView, type PasteMode } from "./lib/api";
+import { api, events, type Entry, type Hole, type Item, type PairRequest, type PanelView, type PasteMode } from "./lib/api";
 import {
   clampSelection,
   entryKey,
@@ -15,6 +15,7 @@ import { isExpandToggle, nextExpansion, type ExpandAction } from "./lib/expand";
 import { ItemRow } from "./ItemRow";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
+import { PairRequests } from "./PairRequests";
 import { ClipboardIcon, CloseIcon, GearIcon, NoResultIcon, PinIcon, SearchIcon, ShieldIcon } from "./icons";
 
 const LIMIT = 200;
@@ -51,6 +52,14 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const [loaded, setLoaded] = useState(false);
   const [selected, setSelected] = useState(0);
   const [notice, setNotice] = useState<string | null>(null);
+  /** Other devices asking to join this device's sync group (device linking). */
+  const [pairRequests, setPairRequests] = useState<PairRequest[]>([]);
+  const loadPairRequests = useCallback(() => {
+    void api
+      .syncStatus()
+      .then((s) => setPairRequests(s.pairRequests ?? []))
+      .catch(() => undefined);
+  }, []);
   const [axTrusted, setAxTrusted] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
   /** The permission banner was closed by the user (persisted in settings). */
@@ -165,16 +174,20 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
         loadAxHint();
         loadNotice();
+        loadPairRequests();
+        void api.syncPairRefresh().catch(() => undefined);
         fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
       }),
       events.onPanelHidden(() => setPanelOpen(false)),
+      events.onSyncPairChanged(loadPairRequests),
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
     loadAxHint();
     loadNotice();
+    loadPairRequests();
     return () => unsubs.forEach((p) => void p.then((un) => un()));
-  }, [refresh, flood, loadAxHint, loadNotice]);
+  }, [refresh, flood, loadAxHint, loadNotice, loadPairRequests]);
 
   // While the permission banner is up (and the panel open), notice the grant
   // made in System Settings without the panel having to be reopened.
@@ -385,6 +398,16 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         </button>
       </div>
 
+      {pairRequests.length > 0 && (
+        <PairRequests
+          variant="banner"
+          requests={pairRequests}
+          onDone={(m) => {
+            if (m) setNotice(m);
+            loadPairRequests();
+          }}
+        />
+      )}
       {!axTrusted && !axHintDismissed && (
         <div className="banner" role="status">
           <span className="banner-icon">

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
-use tauri::menu::MenuItem;
+use tauri::menu::{Menu, MenuItem};
 use tauri::Wry;
 
 use crate::apps::AppFilter;
@@ -29,6 +29,8 @@ pub struct AppState {
     /// App that had focus before the panel was shown (pid on macOS, HWND on Windows).
     pub prev_app: Mutex<Option<i64>>,
     pub pause_menu_item: Mutex<Option<MenuItem<Wry>>>,
+    /// Tray menu and its "参加リクエスト（n）" item (shown only while n > 0).
+    pub pair_menu: Mutex<Option<PairMenu>>,
     pub sync: SyncHandle,
     /// Concealed copies held in memory only (see `hold`).
     pub held: SecretHold,
@@ -51,6 +53,9 @@ pub struct AppState {
     pub apps: AppFilter,
 }
 
+/// The tray menu, its device-linking item, and whether the item is in the menu.
+pub type PairMenu = (Menu<Wry>, MenuItem<Wry>, bool);
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -72,6 +77,7 @@ impl AppState {
             self_write: Mutex::new(None),
             prev_app: Mutex::new(None),
             pause_menu_item: Mutex::new(None),
+            pair_menu: Mutex::new(None),
             held: SecretHold::default(),
             secret_hold: AtomicBool::new(settings.secret_hold),
             secret_hold_secs: AtomicU32::new(hold::clamp_secs(settings.secret_hold_secs)),
