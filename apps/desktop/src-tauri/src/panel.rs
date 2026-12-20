@@ -38,8 +38,51 @@ pub fn init(app: &AppHandle) {
     if let Some(win) = window(app) {
         macos::convert(&win);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if let Some(win) = window(app) {
+        webview2::no_browser_ui(&win);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     let _ = app;
+}
+
+#[cfg(windows)]
+mod webview2 {
+    //! The panel is an app, not a browser page: WebView2's own context menu
+    //! (戻る / 最新の情報に更新 / 名前を付けて保存 / 印刷…) and its browser
+    //! accelerator keys (F5, Ctrl+R, Ctrl+P, Ctrl+F, Alt+←, zoom…) are turned
+    //! off. Text editing keys (Ctrl+A/C/V/X/Z) are not browser accelerators and
+    //! keep working. Debug builds keep the accelerators so F12 opens DevTools.
+    //! The frontend blocks the same keys and menus too (`lib/browserKeys.ts`).
+
+    use tauri::WebviewWindow;
+    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+    use windows_core::Interface;
+
+    pub fn no_browser_ui(win: &WebviewWindow) {
+        let applied = win.with_webview(|webview| {
+            // SAFETY: plain COM calls on the webview's own (UI) thread, which
+            // is where `with_webview` runs this closure.
+            let result = unsafe {
+                webview
+                    .controller()
+                    .CoreWebView2()
+                    .and_then(|core| core.Settings())
+                    .and_then(|settings| {
+                        settings.SetAreDefaultContextMenusEnabled(false)?;
+                        settings
+                            .cast::<ICoreWebView2Settings3>()?
+                            .SetAreBrowserAcceleratorKeysEnabled(cfg!(debug_assertions))
+                    })
+            };
+            if let Err(e) = result {
+                eprintln!("pastetense: WebView2 settings: {e}");
+            }
+        });
+        if let Err(e) = applied {
+            eprintln!("pastetense: WebView2 settings: {e}");
+        }
+    }
 }
 
 /// Shows the panel near the mouse cursor. `view` is "list" or "settings".

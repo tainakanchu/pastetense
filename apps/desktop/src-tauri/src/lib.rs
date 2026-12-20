@@ -138,6 +138,8 @@ pub fn run() {
             commands::app_version,
             commands::list_items,
             commands::get_item_text,
+            commands::open_item_url,
+            commands::clipboard_text,
             commands::take_notice,
             commands::paste_item,
             commands::paste_held,

@@ -72,6 +72,10 @@ rusqlite = { version = "0.44", features = ["bundled-sqlcipher-vendored-openssl"]
 # see platform/macos.rs, which avoids arboard's TIFF decoder).
 arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 keyring = { version = "3", features = ["windows-native"] }
+# The panel's WebView2 settings (no browser context menu / accelerator keys).
+# Same versions Tauri (wry) already builds: no new crates.
+webview2-com = "0.39"
+windows-core = "0.62"
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",

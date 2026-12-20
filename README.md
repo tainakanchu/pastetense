@@ -48,6 +48,8 @@ Details / 詳細: [docs/setup.md](docs/setup.md)
 | `Space` / `⌘/Ctrl + ↓` | Expand row — その場で広げる |
 | `⌘/Ctrl + P` | Pin — ピン留め |
 | `⌘/Ctrl + Backspace` | Delete — 削除 |
+| `⌘/Ctrl + O` | Open URL in browser — ブラウザで開く |
+| Right-click / `Menu` key / `Shift+F10` | Item menu — 項目のメニュー |
 | `⌘/Ctrl + ,` / `Esc` | Settings / Close — 設定 / 閉じる |
 
 ## Docs / ドキュメント

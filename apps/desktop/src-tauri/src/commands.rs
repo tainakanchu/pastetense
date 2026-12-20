@@ -74,6 +74,76 @@ pub async fn get_item_text(state: State<'_, AppState>, id: i64) -> CmdResult<Opt
     db::content(&state.db(), id).map_err(err)
 }
 
+/// Longest URL "ブラウザで開く" hands to the system browser.
+const MAX_OPEN_URL: usize = 2048;
+
+/// The item's text as an http(s) URL that is safe to hand to the system
+/// browser: one token (no whitespace or control characters), a host, no
+/// credentials, at most [`MAX_OPEN_URL`] bytes. Anything else is `None`.
+pub(crate) fn safe_http_url(text: &str) -> Option<String> {
+    let text = text.trim();
+    if text.is_empty() || text.len() > MAX_OPEN_URL {
+        return None;
+    }
+    if text.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    let lower = text.get(..8).unwrap_or(text).to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &text[8..]
+    } else if lower.starts_with("http://") {
+        &text[7..]
+    } else {
+        return None;
+    };
+    // The host comes right after "//" (the parser would read "https:///x" as host "x").
+    if rest.starts_with(['/', '\\']) {
+        return None;
+    }
+    let url = url::Url::parse(text).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none_or(str::is_empty)
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(url.to_string())
+}
+
+/// "ブラウザで開く": opens a text item that is an http(s) URL in the system browser.
+/// The text is read and checked here; the frontend only names the item.
+#[tauri::command]
+pub async fn open_item_url(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    use tauri_plugin_opener::OpenerExt;
+    let text = db::content(&state.db(), id)
+        .map_err(err)?
+        .ok_or("項目が見つかりません")?;
+    let url = safe_http_url(&text).ok_or("http / https の URL ではありません")?;
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map_err(|e| format!("ブラウザを開けません: {e}"))
+}
+
+/// Longest text "貼り付け" in a text field's own menu inserts.
+const MAX_FIELD_PASTE: usize = 10_000;
+
+/// The clipboard's text for the edit menu of a text field (the webview cannot
+/// read the clipboard without a prompt of its own). The same text Ctrl+V / ⌘V
+/// would insert; cut at [`MAX_FIELD_PASTE`] characters.
+#[tauri::command]
+pub async fn clipboard_text() -> CmdResult<Option<String>> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let text = arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .ok()
+            .map(zeroize::Zeroizing::new)?;
+        Some(text.chars().take(MAX_FIELD_PASTE).collect::<String>())
+    })
+    .await
+    .map_err(err)
+}
+
 /// A message the UI shows once (see `db::set_notice`).
 #[tauri::command]
 pub async fn take_notice(state: State<'_, AppState>) -> CmdResult<Option<String>> {
@@ -584,4 +654,40 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
         .await
         .map_err(err)?;
     app.restart()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_http_url;
+
+    #[test]
+    fn opens_only_plain_http_urls() {
+        assert_eq!(
+            safe_http_url("  https://example.com/a?b=c#d \n").as_deref(),
+            Some("https://example.com/a?b=c#d")
+        );
+        assert_eq!(
+            safe_http_url("HTTP://Example.com").as_deref(),
+            Some("http://example.com/")
+        );
+        for bad in [
+            "",
+            "example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "ftp://example.com",
+            "https://",
+            "https:///path",
+            "https://\\\\evil.example",
+            "https://user:pw@example.com",
+            "https://example.com/a b",
+            "https://example.com/\u{7}",
+            "see https://example.com",
+            "https://example.com\nhttps://evil.example",
+        ] {
+            assert_eq!(safe_http_url(bad), None, "{bad:?}");
+        }
+        let long = format!("https://example.com/{}", "a".repeat(super::MAX_OPEN_URL));
+        assert_eq!(safe_http_url(&long), None);
+    }
 }

@@ -330,6 +330,8 @@ function list(query: string, limit: number): Entry[] {
   return [...pinned, ...merged].slice(0, limit);
 }
 
+/** What the edit menu's "貼り付け" inserts in the harness. */
+const mockClipboard = "コピーした文字";
 const delay = <T>(v: T, ms = 0) => new Promise<T>((r) => setTimeout(() => r(v), ms));
 
 /** `?scenario=keyreset`: the backend started a new history (its key was gone). */
@@ -344,6 +346,12 @@ export const mockBackend: Backend = {
     notice = null;
     return delay(n);
   },
+  openItemUrl: (id) => {
+    const text = fullText.get(id) ?? "";
+    console.info("mock: open", text);
+    return delay(undefined);
+  },
+  clipboardText: () => delay(mockClipboard, 10),
   pasteItem: (id, mode) => {
     pastes++;
     const it = items.find((i) => i.id === id);

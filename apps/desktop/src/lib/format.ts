@@ -26,6 +26,9 @@ export function relativeTime(thenMs: number, nowMs: number = Date.now()): string
 export const isMac: boolean =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 
+export const isWindows: boolean =
+  typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent);
+
 const TRANSPORT_LABEL = { gdrive: "Drive", relay: "リレー" } as const;
 
 /** Like `relativeTime`, but with seconds for the first minute ("12秒前"). */

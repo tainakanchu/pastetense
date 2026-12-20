@@ -3,6 +3,7 @@ import { api, events, type Entry, type Hole, type Item, type PairRequest, type P
 import {
   clampSelection,
   entryKey,
+  isImageItem,
   isItem,
   isPlugged,
   isSelectable,
@@ -10,8 +11,24 @@ import {
   unplugExpired,
   visibleEntries,
 } from "./lib/entries";
-import { isMac } from "./lib/format";
+import { isMac, isWindows } from "./lib/format";
 import { isExpandToggle, nextExpansion, type ExpandAction } from "./lib/expand";
+import {
+  editMenu,
+  elementAnchor,
+  isMenuKey,
+  openableUrl,
+  pointerAnchor,
+  rowMenu,
+  type Anchor,
+  type MenuEntry,
+  type MenuItem,
+  type RowAction,
+  type EditAction,
+} from "./lib/contextMenu";
+import { isBrowserKey } from "./lib/browserKeys";
+import { fieldState, runEdit, selectionOf, textFieldOf, type TextField } from "./textField";
+import { ContextMenu } from "./ContextMenu";
 import { ItemRow } from "./ItemRow";
 import { HoleRow } from "./HoleRow";
 import { SettingsView } from "./SettingsView";
@@ -30,6 +47,23 @@ const FLOOD_COOLDOWN_MS = 2000;
 const POP_MS = 180;
 /** Re-check Accessibility trust this often while the banner is up. */
 const AX_POLL_MS = 2000;
+/** After the menu key opened a menu, ignore the webview's own keyboard `contextmenu` for this long. */
+const KEY_MENU_GRACE_MS = 600;
+
+/** An open context menu: for a list row, or a text field's edit menu. */
+type OpenMenu = {
+  /** Each opening is a fresh menu (highlight, placement). */
+  id: number;
+  entries: MenuEntry[];
+  anchor: Anchor;
+  viaKeyboard: boolean;
+} & (
+  | { kind: "row"; entry: Item | Hole }
+  | { kind: "edit"; field: TextField; selection: [number, number] }
+);
+
+/** The panel's box (list or settings), which a menu must stay inside. */
+const panelBounds = () => (document.querySelector(".panel") ?? document.body).getBoundingClientRect();
 
 const reducedMotion = () =>
   typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -86,6 +120,11 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const queryRef = useRef(query);
   queryRef.current = query;
+  const [menu, setMenu] = useState<OpenMenu | null>(null);
+  const menuRef = useRef(menu);
+  menuRef.current = menu;
+  const menuSeq = useRef(0);
+  const keyMenuAtRef = useRef(-Infinity);
 
   const listed = useMemo(() => visibleEntries(entries, query), [entries, query]);
   const visible = useMemo(() => unplugExpired(listed, tick), [listed, tick]);
@@ -161,6 +200,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       }),
       events.onPanelShown((v) => {
         setPanelOpen(true);
+        setMenu(null);
         setView(v);
         setQuery("");
         setSelected(0);
@@ -179,7 +219,10 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
       }),
-      events.onPanelHidden(() => setPanelOpen(false)),
+      events.onPanelHidden(() => {
+        setPanelOpen(false);
+        setMenu(null);
+      }),
       events.onSyncPairChanged(loadPairRequests),
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
@@ -275,6 +318,129 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     }
   }, []);
 
+  const openUrl = useCallback((item: Item) => {
+    if (isImageItem(item) || !openableUrl(item.preview)) return;
+    api.openItemUrl(item.id).catch((e) => setNotice(String(e)));
+  }, []);
+
+  /** What a row menu item (or its shortcut) does. */
+  const runRowAction = useCallback(
+    async (action: RowAction, entry: Item | Hole) => {
+      switch (action) {
+        case "paste":
+        case "copy":
+          return paste(entry, action === "copy" ? "copy" : "paste");
+        case "toggleExpand":
+          return expand({ type: "button", key: entryKey(entry) });
+        case "togglePin":
+          if (!isItem(entry)) return;
+          await api.togglePin(entry.id).catch((e) => setNotice(String(e)));
+          return void refresh();
+        case "delete":
+          if (!isItem(entry)) return;
+          await api.deleteItem(entry.id).catch((e) => setNotice(String(e)));
+          return void refresh();
+        case "openUrl":
+          if (isItem(entry)) openUrl(entry);
+          return;
+      }
+    },
+    [paste, expand, refresh, openUrl],
+  );
+
+  const openRowMenu = useCallback(
+    (index: number, anchor: Anchor | null) => {
+      const entry = visible[index];
+      if (!entry || !isSelectable(entry)) return;
+      const entries = rowMenu(entry, { expanded: entryKey(entry) === expanded, query: queryRef.current });
+      if (entries.length === 0) return;
+      setSelected(index);
+      let at = anchor;
+      if (!at) {
+        const row = listRef.current?.querySelector<HTMLElement>(`[data-index="${index}"]`);
+        if (!row) return;
+        row.scrollIntoView({ block: "nearest" });
+        at = elementAnchor(row.getBoundingClientRect());
+      }
+      setMenu({ id: ++menuSeq.current, kind: "row", entry, entries, anchor: at, viaKeyboard: anchor === null });
+    },
+    [visible, expanded],
+  );
+
+  const openEditMenu = useCallback((field: TextField, anchor: Anchor | null) => {
+    const selection = selectionOf(field);
+    setMenu({
+      id: ++menuSeq.current,
+      kind: "edit",
+      field,
+      selection,
+      entries: editMenu(fieldState(field, selection)),
+      anchor: anchor ?? elementAnchor(field.getBoundingClientRect(), 8),
+      viaKeyboard: anchor === null,
+    });
+  }, []);
+
+  /** Closes the menu; the keyboard goes back to the search box (or the text field). */
+  const closeMenu = useCallback(() => {
+    const m = menuRef.current;
+    setMenu(null);
+    if (m?.kind === "edit") m.field.focus({ preventScroll: true });
+    else inputRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const runMenuItem = useCallback(
+    (item: MenuItem) => {
+      const m = menuRef.current;
+      setMenu(null);
+      if (!m) return;
+      if (m.kind === "edit") {
+        // Synchronously: cut / copy need this click's (or key's) user gesture.
+        runEdit(item.action as EditAction, m.field, m.selection);
+      } else {
+        inputRef.current?.focus({ preventScroll: true });
+        void runRowAction(item.action as RowAction, m.entry);
+      }
+    },
+    [runRowAction],
+  );
+
+  // The webview's own menu never shows: text fields get the edit menu, the
+  // rows theirs (ItemRow / HoleRow), everything else none. Also no browser
+  // keys (reload, print, find, zoom…) and no Ctrl+wheel zoom.
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+      if (performance.now() - keyMenuAtRef.current < KEY_MENU_GRACE_MS) return;
+      if (e.target instanceof Element && e.target.closest(".menu")) return;
+      const field = textFieldOf(e.target);
+      if (!field) return;
+      const fromKeyboard = e.clientX === 0 && e.clientY === 0;
+      openEditMenu(field, fromKeyboard ? null : pointerAnchor(e.clientX, e.clientY));
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (isBrowserKey(e, { mac: isMac, dev: import.meta.env.DEV, editable: textFieldOf(e.target) !== null })) {
+        e.preventDefault();
+      }
+    };
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey) e.preventDefault();
+    };
+    // A mouse button pressed: the next `contextmenu` is the mouse's, not the menu key's.
+    const onPointerDown = () => {
+      keyMenuAtRef.current = -Infinity;
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("contextmenu", onContextMenu);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("contextmenu", onContextMenu);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("wheel", onWheel);
+    };
+  }, [openEditMenu]);
+
   // Shortcut digits 1–9 go to items only; holes (plugged or not) are never numbered.
   const ordinals = useMemo(() => {
     const map = new Map<number, number>();
@@ -290,6 +456,18 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       if (e.isComposing) return; // IME conversion in progress
       // A shortcut is being recorded: every key belongs to the recorder.
       if (e.target instanceof Element && e.target.closest("[data-key-capture]")) return;
+      // Application (Menu) key / Shift+F10: the selected row's menu, else the field's.
+      if (isMenuKey(e)) {
+        e.preventDefault();
+        keyMenuAtRef.current = performance.now();
+        const field = textFieldOf(e.target);
+        if (view === "list" && isSelectable(visible[selected]) && (!field || field === inputRef.current)) {
+          openRowMenu(selected, null);
+        } else if (field) {
+          openEditMenu(field, null);
+        }
+        return;
+      }
       if (e.key === "Escape") {
         e.preventDefault();
         await api.hidePanel();
@@ -332,12 +510,15 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         const index = [...ordinals].find(([, o]) => o === n)?.[0];
         const target = index === undefined ? undefined : visible[index];
         await paste(isItem(target) ? target : undefined, "paste");
+      } else if (mod && e.key.toLowerCase() === "o" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        if (currentItem) openUrl(currentItem);
       } else if (mod && e.key === ",") {
         e.preventDefault();
         setView("settings");
       }
     },
-    [visible, selected, view, paste, refresh, ordinals, toggleExpanded, expand],
+    [visible, selected, view, paste, refresh, ordinals, toggleExpanded, expand, openRowMenu, openEditMenu, openUrl],
   );
 
   useEffect(() => {
@@ -346,7 +527,26 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     return () => window.removeEventListener("keydown", handler);
   }, [onKeyDown]);
 
-  const onHover = useCallback((i: number) => setSelected(i), []);
+  // The selection stays on the menu's row while a menu is open.
+  const onHover = useCallback((i: number) => {
+    if (!menuRef.current) setSelected(i);
+  }, []);
+  const onRowMenu = useCallback((i: number, x: number, y: number) => openRowMenu(i, pointerAnchor(x, y)), [openRowMenu]);
+
+  const menuEl = menu && (
+    <ContextMenu
+      key={menu.id}
+      entries={menu.entries}
+      anchor={menu.anchor}
+      label={menu.kind === "edit" ? "編集" : "項目の操作"}
+      viaKeyboard={menu.viaKeyboard}
+      mac={isMac}
+      showMnemonics={isWindows}
+      bounds={panelBounds}
+      onRun={runMenuItem}
+      onClose={closeMenu}
+    />
+  );
   const onActivate = useCallback(
     (entry: Item | Hole, shift: boolean) => void paste(entry, shift ? "copy" : "paste"),
     [paste],
@@ -354,14 +554,17 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
 
   if (view === "settings") {
     return (
-      <SettingsView
-        onBack={() => {
-          setView("list");
-          loadAxHint();
-          requestAnimationFrame(() => inputRef.current?.focus());
-        }}
-        onCleared={() => void refresh()}
-      />
+      <>
+        <SettingsView
+          onBack={() => {
+            setView("list");
+            loadAxHint();
+            requestAnimationFrame(() => inputRef.current?.focus());
+          }}
+          onCleared={() => void refresh()}
+        />
+        {menuEl}
+      </>
     );
   }
 
@@ -461,6 +664,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   onHover={onHover}
                   onActivate={onActivate}
                   onToggle={onToggle}
+                  onMenu={onRowMenu}
                 />
               ) : (
                 <HoleRow
@@ -474,6 +678,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
                   popping={popping.has(entry.id)}
                   onHover={onHover}
                   onActivate={onActivate}
+                  onMenu={onRowMenu}
                 />
               )}
             </Fragment>
@@ -530,6 +735,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
           <kbd>esc</kbd>閉じる
         </span>
       </div>
+      {menuEl}
     </div>
   );
 }

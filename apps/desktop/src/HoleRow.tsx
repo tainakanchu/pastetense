@@ -1,6 +1,7 @@
 import { memo, useMemo } from "react";
 import type { Hole } from "./lib/api";
 import { formatRemaining, holeLabel } from "./lib/entries";
+import { isMac } from "./lib/format";
 import { HOLE_ROW_HEIGHT, holeMask, holeShape } from "./lib/holeShape";
 
 interface Props {
@@ -18,6 +19,8 @@ interface Props {
   popping: boolean;
   onHover: (index: number) => void;
   onActivate: (hole: Hole, shift: boolean) => void;
+  /** Right-click on a plugged hole: its menu (paste / copy) at the pointer. Plain holes have none. */
+  onMenu?: (index: number, x: number, y: number) => void;
 }
 
 /** Gap between the cut and the lid, so the cut and its core edge stay readable. */
@@ -44,6 +47,7 @@ export const HoleRow = memo(function HoleRow({
   popping,
   onHover,
   onActivate,
+  onMenu,
 }: Props) {
   const shape = useMemo(() => (width > 0 ? holeShape(hole.reason, hole.id, width) : null), [hole.reason, hole.id, width]);
   const mask = useMemo(() => (shape ? holeMask(shape, width) : undefined), [shape, width]);
@@ -109,7 +113,12 @@ export const HoleRow = memo(function HoleRow({
       className={classes.join(" ")}
       style={{ height, ["--hole-h" as string]: `${height}px` }}
       onMouseMove={plugged ? () => onHover(index) : undefined}
-      onClick={plugged ? (e) => onActivate(hole, e.shiftKey) : undefined}
+      onClick={plugged ? (e) => !(isMac && e.ctrlKey) && onActivate(hole, e.shiftKey) : undefined}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (plugged) onMenu?.(index, e.clientX, e.clientY);
+      }}
     >
       <div
         className="hole-surface"

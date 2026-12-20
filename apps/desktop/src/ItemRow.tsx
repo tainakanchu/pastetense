@@ -2,7 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } fr
 import { api, type Item } from "./lib/api";
 import { entryKey, isImageItem, lineCount, urlParts } from "./lib/entries";
 import { expandedText, looksLikeCode, toggleButtonHandlers, toggleLabel } from "./lib/expand";
-import { formatBytes, imageLabel, previewLayout, relativeTime, thumbWidth, truncatePreview } from "./lib/format";
+import { formatBytes, imageLabel, isMac, previewLayout, relativeTime, thumbWidth, truncatePreview } from "./lib/format";
 import { ChevronDownIcon, PinIcon } from "./icons";
 
 interface Props {
@@ -25,6 +25,8 @@ interface Props {
   onActivate: (item: Item, shift: boolean) => void;
   /** The row's ▾ / ▴ button (with the row's `entryKey`); never pastes. */
   onToggle: (key: string) => void;
+  /** Right-click (Ctrl+click on macOS): the row's context menu at the pointer. */
+  onMenu?: (index: number, x: number, y: number) => void;
 }
 
 /** Matches the `.row.expanded` height transition. */
@@ -215,6 +217,7 @@ export const ItemRow = memo(function ItemRow({
   onHover,
   onActivate,
   onToggle,
+  onMenu,
 }: Props) {
   const image = isImageItem(item) ? item.image : undefined;
   const open = expanded;
@@ -256,7 +259,16 @@ export const ItemRow = memo(function ItemRow({
       className={["row", selected && "selected", image && "row-image", open && "expanded"].filter(Boolean).join(" ")}
       style={rowHeight !== undefined ? { height: rowHeight } : undefined}
       onMouseMove={() => onHover(index)}
-      onClick={(e) => onActivate(item, e.shiftKey)}
+      onClick={(e) => {
+        // Ctrl+click is the context menu on macOS, never a paste.
+        if (isMac && e.ctrlKey) return;
+        onActivate(item, e.shiftKey);
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onMenu?.(index, e.clientX, e.clientY);
+      }}
       title={title}
     >
       <div className="row-inner">

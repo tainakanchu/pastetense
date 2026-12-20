@@ -232,6 +232,10 @@ export interface Backend {
   getItemText(id: number): Promise<string | null>;
   /** A one-time message from the backend (e.g. the history was started over); null if none. */
   takeNotice(): Promise<string | null>;
+  /** Opens a text item that is an http(s) URL in the system browser (checked by the backend). */
+  openItemUrl(id: number): Promise<void>;
+  /** The clipboard's text, for a text field's own "貼り付け" (null: no text). */
+  clipboardText(): Promise<string | null>;
   pasteItem(id: number, mode: PasteMode): Promise<PasteResult>;
   /** Paste the secret held for a plugged hole. Rejects once it has expired. */
   pasteHeld(holeId: string, mode: PasteMode): Promise<PasteResult>;
@@ -302,6 +306,8 @@ const tauriBackend: Backend = {
   listItems: (query, limit) => invoke<Entry[]>("list_items", { query, limit }),
   getItemText: (id) => invoke<string | null>("get_item_text", { id }),
   takeNotice: () => invoke<string | null>("take_notice"),
+  openItemUrl: (id) => invoke<void>("open_item_url", { id }),
+  clipboardText: () => invoke<string | null>("clipboard_text"),
   pasteItem: (id, mode) => invoke<PasteResult>("paste_item", { id, mode }),
   pasteHeld: (holeId, mode) => invoke<PasteResult>("paste_held", { holeId, mode }),
   togglePin: (id) => invoke<boolean>("toggle_pin", { id }),
@@ -355,6 +361,8 @@ export const api = {
   listItems: (query: string, limit = 200) => backend().then((b) => b.listItems(query, limit)),
   getItemText: (id: number) => backend().then((b) => b.getItemText(id)),
   takeNotice: () => backend().then((b) => b.takeNotice()),
+  openItemUrl: (id: number) => backend().then((b) => b.openItemUrl(id)),
+  clipboardText: () => backend().then((b) => b.clipboardText()),
   pasteItem: (id: number, mode: PasteMode) => backend().then((b) => b.pasteItem(id, mode)),
   pasteHeld: (holeId: string, mode: PasteMode) => backend().then((b) => b.pasteHeld(holeId, mode)),
   togglePin: (id: number) => backend().then((b) => b.togglePin(id)),
