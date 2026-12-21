@@ -1,6 +1,6 @@
 [package]
 name = "pastetense"
-version = "0.1.6"
+version = "0.1.7"
 description = "Lightweight clipboard history"
 authors = ["pastetense contributors"]
 license = "MIT"
