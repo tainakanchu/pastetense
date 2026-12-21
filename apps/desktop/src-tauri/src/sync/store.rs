@@ -12,8 +12,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::op::{item_id, Change, Clock, Content, Hlc, ItemState, Op, OpKind};
 use crate::db;
+use crate::formats::Formats;
 
 /// Larger texts stay local-only (keeps relay messages well below 1 MiB).
+/// A text's formats travel with it only while text and formats together stay
+/// within this too; otherwise the text syncs alone (see `OpKind::Add::fmt`).
 pub const SYNC_MAX_TEXT_BYTES: usize = 128 * 1024;
 /// Larger images (PNG size) stay local-only.
 pub const SYNC_MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -71,6 +74,20 @@ CREATE TABLE IF NOT EXISTS sync_blob_owned (
 "#;
 
 type Result<T> = rusqlite::Result<T>;
+
+/// Columns added after the first release of `SCHEMA` (called by `db::migrate`).
+pub fn migrate(conn: &Connection) -> Result<()> {
+    // 0.1.7: HLC of the last formats applied to the item (see `OpKind::Add::fmt`).
+    let has_fmt: bool = conn.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('sync_items') WHERE name = 'fmt_hlc'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_fmt {
+        conn.execute_batch("ALTER TABLE sync_items ADD COLUMN fmt_hlc TEXT;")?;
+    }
+    Ok(())
+}
 
 pub fn now_ms() -> i64 {
     crate::watcher::now_ms()
@@ -267,22 +284,66 @@ fn record(conn: &Connection, kind: OpKind, hash: i64) -> Result<bool> {
     let (mut state, _) = load_state(&tx, op.id())?.unwrap_or_default();
     state.apply(&op);
     save_state(&tx, op.id(), &state, Some(hash))?;
+    if let OpKind::Add { fmt: Some(_), .. } = &op.kind {
+        set_fmt_hlc(&tx, op.id(), &op.hlc)?;
+    }
     push_outbox(&tx, &op)?;
     tx.commit()?;
     Ok(true)
 }
 
-/// A text was captured or used again (paste). Returns true if an op was queued.
+/// A text was captured or used again (paste). Returns true if an op was
+/// queued. The op carries the formats stored with the text in the history
+/// (call after saving it) when both fit `SYNC_MAX_TEXT_BYTES` together.
 pub fn record_add(conn: &Connection, text: &str, used_at: i64) -> Result<bool> {
     if text.len() > SYNC_MAX_TEXT_BYTES {
         return Ok(false);
     }
+    let hash = db::hash_text(text);
     let kind = OpKind::Add {
         id: item_id(text),
         text: text.to_string(),
         used: used_at,
+        fmt: local_formats(conn, hash)?.and_then(|f| sync_formats(text, f)),
     };
-    record(conn, kind, db::hash_text(text))
+    record(conn, kind, hash)
+}
+
+/// The formats of the local text item with `hash` (`None`: no such item).
+fn local_formats(conn: &Connection, hash: i64) -> Result<Option<Formats>> {
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM items WHERE hash = ?1 AND kind = 'text'",
+            [hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    id.map(|id| db::formats(conn, id)).transpose()
+}
+
+/// The formats an `Add` of `text` may carry: all of them, or none at all
+/// (`None` = not sent) when text and formats exceed `SYNC_MAX_TEXT_BYTES`.
+fn sync_formats(text: &str, formats: Formats) -> Option<Formats> {
+    (text.len() + formats.len() <= SYNC_MAX_TEXT_BYTES).then_some(formats)
+}
+
+fn fmt_hlc(conn: &Connection, uid: &str) -> Result<Option<Hlc>> {
+    let v: Option<Option<String>> = conn
+        .query_row(
+            "SELECT fmt_hlc FROM sync_items WHERE uid = ?1",
+            [uid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(v.flatten().and_then(|h| h.parse().ok()))
+}
+
+fn set_fmt_hlc(conn: &Connection, uid: &str, hlc: &Hlc) -> Result<()> {
+    conn.execute(
+        "UPDATE sync_items SET fmt_hlc = ?2 WHERE uid = ?1",
+        params![uid, hlc.to_string()],
+    )?;
+    Ok(())
 }
 
 /// An image of the local history, as an `AddImage` would describe it.
@@ -508,13 +569,54 @@ pub fn queue_snapshot(conn: &Connection) -> Result<usize> {
             }),
             None => None,
         };
-        for op in state.to_ops(&uid, content) {
+        let mut ops = state.to_ops(&uid, content);
+        if let (Some(Live::Text(text)), Some(h)) = (&live, hash) {
+            with_snapshot_formats(&tx, &uid, text, h, &mut ops)?;
+        }
+        for op in ops {
             push_outbox(&tx, &op)?;
             n += 1;
         }
     }
     tx.commit()?;
     Ok(n)
+}
+
+/// Formats in a snapshot keep the HLC they were applied with: on the `Add`
+/// itself when that is the same HLC, else as a second, older `Add` (which
+/// changes nothing but the formats on a replica that has older ones).
+fn with_snapshot_formats(
+    conn: &Connection,
+    uid: &str,
+    text: &str,
+    hash: i64,
+    ops: &mut Vec<Op>,
+) -> Result<()> {
+    let (Some(fhlc), Some(formats)) = (fmt_hlc(conn, uid)?, local_formats(conn, hash)?) else {
+        return Ok(());
+    };
+    let Some(formats) = sync_formats(text, formats) else {
+        return Ok(());
+    };
+    let Some(add) = ops
+        .iter_mut()
+        .find(|o| matches!(o.kind, OpKind::Add { .. }))
+    else {
+        return Ok(());
+    };
+    if add.hlc == fhlc {
+        if let OpKind::Add { fmt, .. } = &mut add.kind {
+            *fmt = Some(formats);
+        }
+        return Ok(());
+    }
+    let mut older = add.clone();
+    older.hlc = fhlc;
+    if let OpKind::Add { fmt, .. } = &mut older.kind {
+        *fmt = Some(formats);
+    }
+    ops.push(older);
+    Ok(())
 }
 
 /// What a live item's `Add` / `AddImage` needs (owned).
@@ -619,12 +721,40 @@ pub fn apply_remote(conn: &Connection, op: &Op, max_items: u32) -> Result<bool> 
     };
     let change = state.apply(op);
     save_state(&tx, op.id(), &state, hash)?;
-    let changed = match hash {
+    let mut changed = match hash {
         Some(h) => materialize(&tx, op.id(), &state, h, change, content, max_items)?,
         None => false,
     };
+    if let (OpKind::Add { fmt: Some(f), .. }, Some(h)) = (&op.kind, hash) {
+        changed |= apply_formats(&tx, op.id(), &op.hlc, h, f)?;
+    }
     tx.commit()?;
     Ok(changed)
+}
+
+/// Formats from a remote `Add`: taken if newer than the last formats applied
+/// (by HLC), and stored with the item if it is in the history. Returns true
+/// if the item's visible "has formatting" state may have changed.
+fn apply_formats(conn: &Connection, uid: &str, hlc: &Hlc, hash: i64, f: &Formats) -> Result<bool> {
+    if fmt_hlc(conn, uid)?.is_some_and(|cur| cur >= *hlc) {
+        return Ok(false);
+    }
+    set_fmt_hlc(conn, uid, hlc)?;
+    let id: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM items WHERE hash = ?1 AND kind = 'text'",
+            [hash],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(id) = id else {
+        return Ok(false);
+    };
+    if db::formats(conn, id)? == *f {
+        return Ok(false);
+    }
+    db::set_formats(conn, id, f)?;
+    Ok(true)
 }
 
 fn materialize(
@@ -1292,5 +1422,169 @@ mod tests {
         // Sync off: only the bookkeeping is reset.
         set_emitting(&c, false).unwrap();
         assert_eq!(reset_drive_state(&c, "gdrive").unwrap(), None);
+    }
+
+    // ---------------------------------------------------------------- formats
+
+    fn rich(html: &str) -> Formats {
+        Formats::new(Some(html.as_bytes().to_vec()), Some(b"{\\rtf1 x}".to_vec()))
+    }
+
+    fn formats_of(c: &Connection, text: &str) -> Option<Formats> {
+        let id = list(c, "", 100)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.preview == text)?
+            .id;
+        Some(db::formats(c, id).unwrap())
+    }
+
+    fn capture(c: &Connection, text: &str, f: &Formats, now: i64) {
+        db::save_rich(c, text, f, now).unwrap();
+        record_add(c, text, now).unwrap();
+    }
+
+    fn add_fmt(op: &Op) -> Option<&Formats> {
+        match &op.kind {
+            OpKind::Add { fmt, .. } => fmt.as_ref(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn formats_sync_with_their_text() {
+        let a = conn();
+        let b = conn();
+        capture(&a, "styled", &rich("<b>styled</b>"), 10);
+        capture(&a, "plain", &Formats::default(), 11);
+        let ops = drain(&a);
+        assert_eq!(add_fmt(&ops[0]), Some(&rich("<b>styled</b>")));
+        assert_eq!(
+            add_fmt(&ops[1]),
+            Some(&Formats::default()),
+            "explicitly plain"
+        );
+        for op in &ops {
+            apply_remote(&b, op, 100).unwrap();
+        }
+        assert_eq!(formats_of(&b, "styled"), Some(rich("<b>styled</b>")));
+        assert!(list(&b, "", 10)
+            .unwrap()
+            .iter()
+            .any(|i| i.preview == "styled" && i.rich));
+        assert_eq!(formats_of(&b, "plain"), Some(Formats::default()));
+
+        // Re-copied on b with other formatting: a takes the newer formats.
+        trim_outbox(&a, outbox_head(&a).unwrap()).unwrap();
+        capture(&b, "styled", &rich("<i>styled</i>"), 20);
+        for op in drain(&b) {
+            apply_remote(&a, &op, 100).unwrap();
+        }
+        assert_eq!(formats_of(&a, "styled"), Some(rich("<i>styled</i>")));
+        // A paste on a re-sends its (same) formats.
+        record_add(&a, "styled", 30).unwrap();
+        assert_eq!(add_fmt(&drain(&a)[0]), Some(&rich("<i>styled</i>")));
+    }
+
+    #[test]
+    fn formats_converge_in_any_order_and_old_devices_keep_them() {
+        let src = conn();
+        capture(&src, "t", &rich("<b>1</b>"), 1);
+        capture(&src, "t", &rich("<b>2</b>"), 2);
+        let mut ops = drain(&src);
+        // A device before 0.1.7 copies the same text later: no `fmt` at all.
+        let mut old = ops[1].clone();
+        old.hlc.wall += 100;
+        if let OpKind::Add { fmt, used, .. } = &mut old.kind {
+            *fmt = None;
+            *used += 100;
+        }
+        ops.push(old);
+        let orders: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let r = conn();
+            for i in order {
+                apply_remote(&r, &ops[i], 100).unwrap();
+                apply_remote(&r, &ops[i], 100).unwrap();
+            }
+            assert_eq!(formats_of(&r, "t"), Some(rich("<b>2</b>")), "{order:?}");
+            assert_eq!(list(&r, "", 10).unwrap()[0].last_used_at, 102);
+        }
+    }
+
+    #[test]
+    fn large_formats_stay_local_and_text_syncs_alone() {
+        let a = conn();
+        let b = conn();
+        // b already knows the text with some formatting.
+        capture(&b, "big table", &rich("<table>old</table>"), 1);
+        for op in drain(&b) {
+            apply_remote(&a, &op, 100).unwrap();
+        }
+        let html = format!("<table>{}</table>", "x".repeat(SYNC_MAX_TEXT_BYTES));
+        capture(&a, "big table", &rich(&html), 5);
+        let ops = drain(&a);
+        let add = ops.last().unwrap();
+        assert_eq!(add_fmt(add), None, "over the limit together: text only");
+        apply_remote(&b, add, 100).unwrap();
+        assert_eq!(list(&b, "", 10).unwrap()[0].last_used_at, 5);
+        assert_eq!(
+            formats_of(&b, "big table"),
+            Some(rich("<table>old</table>"))
+        );
+        // Locally the formats are kept in full.
+        assert_eq!(formats_of(&a, "big table"), Some(rich(&html)));
+        // Exactly at the limit, they travel.
+        let t = "fits";
+        let fits = Formats::new(Some(vec![b'a'; SYNC_MAX_TEXT_BYTES - t.len()]), None);
+        capture(&a, t, &fits, 6);
+        assert_eq!(add_fmt(drain(&a).last().unwrap()), Some(&fits));
+    }
+
+    #[test]
+    fn snapshot_carries_formats_with_their_clock() {
+        let a = conn();
+        capture(&a, "doc", &rich("<h1>doc</h1>"), 1);
+        // A newer plain Add from an old device moves the live register past the formats'.
+        let mut old = drain(&a)[0].clone();
+        old.hlc.wall += 50;
+        if let OpKind::Add { fmt, .. } = &mut old.kind {
+            *fmt = None;
+        }
+        apply_remote(&a, &old, 100).unwrap();
+        capture(&a, "same", &rich("<p>same</p>"), 2);
+        trim_outbox(&a, outbox_head(&a).unwrap()).unwrap();
+
+        queue_snapshot(&a).unwrap();
+        let snap = drain(&a);
+        let doc_adds: Vec<&Op> = snap
+            .iter()
+            .filter(|o| matches!(&o.kind, OpKind::Add { text, .. } if text == "doc"))
+            .collect();
+        assert_eq!(doc_adds.len(), 2, "live Add + the formats' own (older) Add");
+        assert_eq!(add_fmt(doc_adds[0]), None);
+        assert_eq!(add_fmt(doc_adds[1]), Some(&rich("<h1>doc</h1>")));
+        assert!(doc_adds[1].hlc < doc_adds[0].hlc);
+        let same: Vec<&Op> = snap
+            .iter()
+            .filter(|o| matches!(&o.kind, OpKind::Add { text, .. } if text == "same"))
+            .collect();
+        assert_eq!(same.len(), 1);
+        assert_eq!(add_fmt(same[0]), Some(&rich("<p>same</p>")));
+
+        let b = conn();
+        for op in &snap {
+            apply_remote(&b, op, 100).unwrap();
+        }
+        assert_eq!(formats_of(&b, "doc"), Some(rich("<h1>doc</h1>")));
+        assert_eq!(formats_of(&b, "same"), Some(rich("<p>same</p>")));
+        assert_eq!(previews(&b).len(), 2);
     }
 }

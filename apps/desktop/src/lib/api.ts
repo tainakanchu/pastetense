@@ -74,6 +74,12 @@ export interface Item {
   contentType?: "text" | "image";
   /** Present for images only (`preview` is "" and `charCount` 0 then). */
   image?: ImageInfo;
+  /**
+   * A text copied with formatting (HTML / RTF kept next to the text, encrypted
+   * like it). Enter pastes it with the formatting, Shift+Enter as plain text.
+   * Missing means plain text.
+   */
+  rich?: boolean;
 }
 
 export interface ImageInfo {
@@ -124,7 +130,7 @@ export interface Settings {
   axHintDismissed: boolean;
   /**
    * After pasting from the panel, put back what was on the clipboard before
-   * (default false). Copy-only (Shift+Enter) never restores.
+   * (default false). Copy-only (⌘C / Ctrl+C) never restores.
    */
   restoreClipboard: boolean;
   /**
@@ -211,7 +217,12 @@ export interface NewSyncCode {
   code: string;
 }
 
-export type PasteMode = "paste" | "copy";
+/**
+ * - "paste": Enter — with formatting (text items copied with HTML / RTF), then paste.
+ * - "plain": Shift+Enter — the text only, then paste. Images and held secrets: same as "paste".
+ * - "copy":  ⌘C / Ctrl+C — onto the clipboard (with formatting) without pasting.
+ */
+export type PasteMode = "paste" | "plain" | "copy";
 
 export interface PasteResult {
   /** true when the paste keystroke was sent; false = copied only. */

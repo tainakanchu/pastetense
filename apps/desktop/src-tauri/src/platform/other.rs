@@ -54,6 +54,29 @@ pub fn has_image() -> bool {
     true
 }
 
+/// HTML through arboard (X11 `text/html`) when offered; no RTF here.
+pub fn read_formats() -> crate::formats::Formats {
+    let html = arboard::Clipboard::new()
+        .and_then(|mut cb| cb.get().html())
+        .ok()
+        .map(String::into_bytes);
+    crate::formats::Formats::new(html, None)
+}
+
+/// Text and HTML (arboard offers both targets); RTF is not written here.
+pub fn write_rich(text: &str, formats: &crate::formats::Formats) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    match formats
+        .html
+        .as_deref()
+        .and_then(|b| std::str::from_utf8(b).ok())
+    {
+        Some(html) => cb.set().html(html, Some(text)),
+        None => cb.set_text(text),
+    }
+    .map_err(|e| e.to_string())
+}
+
 pub fn read_image() -> Option<crate::images::ClipImage> {
     super::arboard_read_image()
 }

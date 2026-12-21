@@ -27,6 +27,7 @@ import {
   type EditAction,
 } from "./lib/contextMenu";
 import { isBrowserKey } from "./lib/browserKeys";
+import { pasteKey } from "./lib/listKeys";
 import { fieldState, runEdit, selectionOf, textFieldOf, type TextField } from "./textField";
 import { ContextMenu } from "./ContextMenu";
 import { ItemRow } from "./ItemRow";
@@ -328,8 +329,9 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     async (action: RowAction, entry: Item | Hole) => {
       switch (action) {
         case "paste":
+        case "plain":
         case "copy":
-          return paste(entry, action === "copy" ? "copy" : "paste");
+          return paste(entry, action);
         case "toggleExpand":
           return expand({ type: "button", key: entryKey(entry) });
         case "togglePin":
@@ -477,7 +479,13 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       const mod = isMac ? e.metaKey : e.ctrlKey;
       const current = visible[selected];
       const currentItem = isItem(current) ? current : undefined;
-      if (isExpandToggle(e, queryRef.current, isMac)) {
+      const field = textFieldOf(e.target);
+      const [from, to] = field ? selectionOf(field) : [0, 0];
+      const pasteMode = pasteKey(e, { mac: isMac, textSelected: from !== to });
+      if (pasteMode) {
+        e.preventDefault();
+        await paste(current, pasteMode);
+      } else if (isExpandToggle(e, queryRef.current, isMac)) {
         // Space with an empty search box is never typed, even on a hole.
         e.preventDefault();
         toggleExpanded();
@@ -489,9 +497,6 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         e.preventDefault();
         expand({ type: "keyMove" });
         setSelected((s) => stepSelection(visible, s, -1));
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        await paste(current, e.shiftKey ? "copy" : "paste");
       } else if (mod && e.key.toLowerCase() === "p") {
         e.preventDefault();
         if (currentItem) {
@@ -548,7 +553,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
     />
   );
   const onActivate = useCallback(
-    (entry: Item | Hole, shift: boolean) => void paste(entry, shift ? "copy" : "paste"),
+    (entry: Item | Hole, shift: boolean) => void paste(entry, shift ? "plain" : "paste"),
     [paste],
   );
 
@@ -708,12 +713,16 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         <li className="list-fill" role="presentation" aria-hidden />
       </ul>
 
+      {/* Fits 440 px with Windows' "Ctrl+" labels; delete (⌘⌫ / Ctrl+Backspace) is in the row menu. */}
       <div className="footer" aria-hidden>
         <span>
           <kbd>↵</kbd>貼り付け
         </span>
         <span>
-          <kbd>⇧↵</kbd>コピー
+          <kbd>⇧↵</kbd>書式なし
+        </span>
+        <span>
+          <kbd>{MOD}C</kbd>コピー
         </span>
         <span>
           {query === "" ? (
@@ -727,9 +736,6 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         </span>
         <span>
           <kbd>{MOD}P</kbd>ピン
-        </span>
-        <span>
-          <kbd>{MOD}⌫</kbd>削除
         </span>
         <span>
           <kbd>esc</kbd>閉じる

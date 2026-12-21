@@ -5,7 +5,7 @@
 //! is written and pasted, and after `RESTORE_DELAY` the snapshot is written back,
 //! but only if the clipboard still holds what we wrote (change counter unchanged).
 //!
-//! - Copy-only (Shift+Enter) never restores: the user wants the entry on the clipboard.
+//! - Copy-only (⌘C / Ctrl+C) never restores: the user wants the entry on the clipboard.
 //! - If the keystroke could not be sent, the entry stays on the clipboard ("copy only").
 //! - An empty previous clipboard is not "restored" to empty: our entry stays.
 //! - A snapshot larger than `MAX_SNAPSHOT_BYTES` is dropped and nothing is restored.
@@ -32,7 +32,7 @@ const GUARD_WINDOW: Duration = Duration::from_secs(3);
 
 /// Whether to snapshot the clipboard before writing an entry.
 pub fn should_snapshot(enabled: bool, mode: PasteMode) -> bool {
-    enabled && mode == PasteMode::Paste
+    enabled && mode.pastes()
 }
 
 /// What the snapshot attempt found (content-free, for the decision).
@@ -229,6 +229,7 @@ mod tests {
     #[test]
     fn copy_mode_and_off_never_snapshot() {
         assert!(should_snapshot(true, PasteMode::Paste));
+        assert!(should_snapshot(true, PasteMode::Plain));
         assert!(!should_snapshot(true, PasteMode::Copy));
         assert!(!should_snapshot(false, PasteMode::Paste));
         assert!(!should_snapshot(false, PasteMode::Copy));

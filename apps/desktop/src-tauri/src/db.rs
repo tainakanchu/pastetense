@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::apps::App;
 use crate::atrest::{apply_key, HistoryKey};
+use crate::formats::{Formats, KIND_HTML, KIND_RTF};
 use crate::sync::SyncMode;
 
 /// Texts larger than this (in bytes) are not stored.
@@ -30,6 +31,9 @@ pub struct Item {
     pub content_type: ContentType,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<ImageInfo>,
+    /// A text item with formatting (HTML / RTF) kept next to its text.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub rich: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
@@ -63,8 +67,14 @@ pub struct NewImage<'a> {
 /// What `paste_item` writes back to the clipboard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Payload {
-    Text(String),
-    Image { key: String },
+    /// The text and the formatting kept with it (empty for plain copies).
+    Text {
+        text: String,
+        formats: Formats,
+    },
+    Image {
+        key: String,
+    },
 }
 
 /// Why a clipboard copy was deliberately not recorded (see `lib/api.ts`).
@@ -290,8 +300,24 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          WHEN old.image_key IS NOT NULL BEGIN
              INSERT OR IGNORE INTO image_trash (key) VALUES (old.image_key);
          END;",
-    )
+    )?;
+    // 0.1.7: formatting kept with text items (none for items stored before).
+    conn.execute_batch(FORMATS_SCHEMA)?;
+    crate::sync::store::migrate(conn)
 }
+
+/// HTML / RTF of text items (see `crate::formats`), in the same encrypted
+/// file as the text. Removed with their item.
+const FORMATS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS item_formats (
+    item_id INTEGER NOT NULL,
+    kind    TEXT    NOT NULL,
+    data    BLOB    NOT NULL,
+    PRIMARY KEY (item_id, kind)
+);
+CREATE TRIGGER IF NOT EXISTS items_formats_ad AFTER DELETE ON items BEGIN
+    DELETE FROM item_formats WHERE item_id = old.id;
+END;";
 
 /// Stable 64-bit FNV-1a hash (std's hasher is not guaranteed stable across releases).
 pub fn hash_text(text: &str) -> i64 {
@@ -303,8 +329,29 @@ pub fn hash_text(text: &str) -> i64 {
     h as i64
 }
 
-/// Store a captured text, or bump `last_used_at` if the same text already exists.
+/// Store a captured plain-text copy (see `save_rich`).
+#[cfg(test)]
 pub fn save(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> {
+    save_rich(conn, text, &Formats::default(), now)
+}
+
+/// Store a captured text with its formatting, or bump `last_used_at` if the
+/// same text already exists. The text alone is the item's identity: a re-copy
+/// with other (or no) formatting keeps the item and replaces its formats with
+/// the newest copy's.
+pub fn save_rich(
+    conn: &Connection,
+    text: &str,
+    formats: &Formats,
+    now: i64,
+) -> rusqlite::Result<Saved> {
+    let saved = save_text(conn, text, now)?;
+    let (Saved::Inserted(id) | Saved::Bumped(id)) = saved;
+    set_formats(conn, id, formats)?;
+    Ok(saved)
+}
+
+fn save_text(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> {
     let hash = hash_text(text);
     let bumped: Option<i64> = conn
         .query_row(
@@ -322,6 +369,35 @@ pub fn save(conn: &Connection, text: &str, now: i64) -> rusqlite::Result<Saved> 
         params![text, hash, now, text.chars().count() as i64],
     )?;
     Ok(Saved::Inserted(conn.last_insert_rowid()))
+}
+
+/// Replaces the formats kept with text item `id` (empty: none).
+pub fn set_formats(conn: &Connection, id: i64, formats: &Formats) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM item_formats WHERE item_id = ?1", [id])?;
+    for (kind, data) in formats.parts() {
+        conn.execute(
+            "INSERT INTO item_formats (item_id, kind, data) VALUES (?1, ?2, ?3)",
+            params![id, kind, data],
+        )?;
+    }
+    Ok(())
+}
+
+/// The formats kept with item `id` (empty if none).
+pub fn formats(conn: &Connection, id: i64) -> rusqlite::Result<Formats> {
+    let mut stmt = conn.prepare("SELECT kind, data FROM item_formats WHERE item_id = ?1")?;
+    let rows = stmt.query_map([id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut f = Formats::default();
+    for row in rows {
+        match row? {
+            (k, data) if k == KIND_HTML => f.html = Some(data),
+            (k, data) if k == KIND_RTF => f.rtf = Some(data),
+            _ => {}
+        }
+    }
+    Ok(f)
 }
 
 /// Bump an image that is already stored (same pixels). Returns its row id.
@@ -493,7 +569,8 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
     let mut sql = format!(
         "SELECT items.id, substr(items.content, 1, {PREVIEW_CHARS}), items.created_at,
                 items.last_used_at, items.pinned, items.char_count,
-                items.kind, items.image_key, items.width, items.height, items.bytes
+                items.kind, items.image_key, items.width, items.height, items.bytes,
+                EXISTS (SELECT 1 FROM item_formats f WHERE f.item_id = items.id)
          FROM items"
     );
     let mut args: Vec<String> = Vec::new();
@@ -538,6 +615,7 @@ pub fn list(conn: &Connection, query: &str, limit: u32) -> rusqlite::Result<Vec<
             } else {
                 ContentType::Text
             },
+            rich: image.is_none() && r.get::<_, bool>(11)?,
             image,
         })
     })?;
@@ -556,18 +634,21 @@ pub fn content(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
 
 /// What pasting item `id` puts on the clipboard.
 pub fn payload(conn: &Connection, id: i64) -> rusqlite::Result<Option<Payload>> {
-    conn.query_row(
-        "SELECT kind, content, image_key FROM items WHERE id = ?1",
-        [id],
-        |r| {
-            let kind: String = r.get(0)?;
-            Ok(match (kind.as_str(), r.get::<_, Option<String>>(2)?) {
-                ("image", Some(key)) => Payload::Image { key },
-                _ => Payload::Text(r.get(1)?),
-            })
-        },
-    )
-    .optional()
+    let row: Option<(String, String, Option<String>)> = conn
+        .query_row(
+            "SELECT kind, content, image_key FROM items WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    Ok(match row {
+        None => None,
+        Some((kind, _, Some(key))) if kind == "image" => Some(Payload::Image { key }),
+        Some((_, text, _)) => Some(Payload::Text {
+            text,
+            formats: formats(conn, id)?,
+        }),
+    })
 }
 
 pub fn touch(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
@@ -1014,6 +1095,79 @@ mod tests {
         drop(c);
         // Opening again is a no-op.
         open(&path, &test_key()).unwrap();
+    }
+
+    #[test]
+    fn migrates_a_database_without_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v016.sqlite3");
+        {
+            // As 0.1.6 left it: images migrated, no formats table, no `fmt_hlc`.
+            let c = Connection::open(&path).unwrap();
+            apply_key(&c, &test_key()).unwrap();
+            c.execute_batch(SCHEMA).unwrap();
+            c.execute_batch(crate::sync::store::SCHEMA).unwrap();
+            c.execute_batch(
+                "ALTER TABLE items ADD COLUMN kind TEXT NOT NULL DEFAULT 'text';
+                 ALTER TABLE items ADD COLUMN image_key TEXT;
+                 ALTER TABLE items ADD COLUMN width INTEGER;
+                 ALTER TABLE items ADD COLUMN height INTEGER;
+                 ALTER TABLE items ADD COLUMN bytes INTEGER;",
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO items (content, hash, created_at, last_used_at, pinned, char_count)
+                 VALUES ('kept', ?1, 1, 1, 0, 4)",
+                [hash_text("kept")],
+            )
+            .unwrap();
+            c.execute("INSERT INTO sync_items (uid, hash) VALUES ('u', 1)", [])
+                .unwrap();
+        }
+        let c = open(&path, &test_key()).unwrap();
+        let items = list(&c, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].rich, "existing items have no formats");
+        assert_eq!(
+            payload(&c, items[0].id).unwrap(),
+            Some(Payload::Text {
+                text: "kept".into(),
+                formats: Formats::default()
+            })
+        );
+        let fmt_hlc: Option<String> = c
+            .query_row("SELECT fmt_hlc FROM sync_items WHERE uid = 'u'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fmt_hlc, None);
+        let f = Formats::new(Some(b"<b>kept</b>".to_vec()), None);
+        save_rich(&c, "kept", &f, 2).unwrap();
+        assert_eq!(formats(&c, items[0].id).unwrap(), f);
+        drop(c);
+        let c = open(&path, &test_key()).unwrap();
+        assert!(list(&c, "", 10).unwrap()[0].rich, "reopening keeps them");
+    }
+
+    #[test]
+    fn formats_are_stored_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("enc.sqlite3");
+        let marker = b"<b>FORMAT-MARKER-7Qx</b>";
+        {
+            let c = open(&path, &test_key()).unwrap();
+            let f = Formats::new(
+                Some(marker.to_vec()),
+                Some(b"{\\rtf1 RTF-MARKER-7Qx}".to_vec()),
+            );
+            save_rich(&c, "visible", &f, 1).unwrap();
+        }
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+            for needle in [&marker[..], b"RTF-MARKER-7Qx"] {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle));
+            }
+        }
     }
 
     #[test]

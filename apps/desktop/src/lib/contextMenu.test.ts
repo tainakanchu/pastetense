@@ -42,16 +42,19 @@ const actions = (m: MenuEntry[]) => m.map((e) => (e.kind === "item" ? e.action :
 const items = (m: MenuEntry[]) => m.filter((e): e is MenuItem => e.kind === "item");
 
 describe("row menu items per entry kind", () => {
-  it("text: paste / copy | expand / pin | delete", () => {
-    expect(actions(rowMenu(text, ctx))).toEqual(["paste", "copy", "|", "toggleExpand", "togglePin", "|", "delete"]);
+  it("text: paste / plain / copy | expand / pin | delete", () => {
+    expect(actions(rowMenu(text, ctx))).toEqual(["paste", "plain", "copy", "|", "toggleExpand", "togglePin", "|", "delete"]);
+    expect(items(rowMenu(text, ctx)).find((i) => i.action === "plain")?.disabled).toBeFalsy();
+    expect(items(rowMenu({ ...text, rich: true }, ctx)).find((i) => i.action === "plain")?.disabled).toBeFalsy();
   });
   it("url: adds ブラウザで開く before delete", () => {
     const m = rowMenu(url, ctx);
-    expect(actions(m)).toEqual(["paste", "copy", "|", "toggleExpand", "togglePin", "|", "openUrl", "|", "delete"]);
+    expect(actions(m)).toEqual(["paste", "plain", "copy", "|", "toggleExpand", "togglePin", "|", "openUrl", "|", "delete"]);
     expect(items(m).find((i) => i.action === "openUrl")?.label).toBe("ブラウザで開く");
   });
-  it("image: no open, expand stays (the preview)", () => {
-    expect(actions(rowMenu(image, ctx))).toEqual(["paste", "copy", "|", "toggleExpand", "togglePin", "|", "delete"]);
+  it("image: no open, expand stays (the preview); no formatting to drop", () => {
+    expect(actions(rowMenu(image, ctx))).toEqual(["paste", "plain", "copy", "|", "toggleExpand", "togglePin", "|", "delete"]);
+    expect(items(rowMenu(image, ctx)).find((i) => i.action === "plain")?.disabled).toBe(true);
   });
   it("plugged hole: paste / copy only; plain hole: no menu", () => {
     expect(actions(rowMenu(plugged, ctx))).toEqual(["paste", "copy"]);
@@ -62,7 +65,7 @@ describe("row menu items per entry kind", () => {
     const pinned = items(rowMenu({ ...text, pinned: true }, { expanded: true, query: "" }));
     expect(pinned.map((i) => i.label)).toContain("ピンを外す");
     expect(pinned.map((i) => i.label)).toContain("折りたたむ");
-    expect(items(rowMenu(text, ctx)).map((i) => i.label)).toEqual(["貼り付け", "コピーのみ", "展開", "ピン留め", "削除"]);
+    expect(items(rowMenu(text, ctx)).map((i) => i.label)).toEqual(["貼り付け", "書式なしで貼り付け", "コピーのみ", "展開", "ピン留め", "削除"]);
   });
   it("delete is destructive; mnemonics are unique per menu", () => {
     for (const e of [text, url, image, plugged]) {
@@ -70,6 +73,8 @@ describe("row menu items per entry kind", () => {
       expect(new Set(m.map((i) => i.mnemonic)).size).toBe(m.length);
     }
     expect(items(rowMenu(text, ctx)).find((i) => i.action === "delete")?.destructive).toBe(true);
+    expect(items(rowMenu(text, ctx)).map((i) => i.mnemonic)).toEqual(["P", "T", "C", "E", "I", "D"]);
+    expect(items(rowMenu(plugged, ctx)).map((i) => i.mnemonic)).toEqual(["P", "C"]);
   });
   it("expand shows Space with an empty search, ⌘↓ / Ctrl+↓ while searching", () => {
     const exp = (q: string) => items(rowMenu(text, { expanded: false, query: q })).find((i) => i.action === "toggleExpand")!;
@@ -82,10 +87,11 @@ describe("row menu items per entry kind", () => {
 describe("shortcut labels", () => {
   it("platform-aware, like native menus", () => {
     const m = items(rowMenu(url, ctx));
-    expect(m.map((i) => shortcutLabel(i.shortcut!, true))).toEqual(["↩", "⇧↩", "Space", "⌘P", "⌘O", "⌘⌫"]);
+    expect(m.map((i) => shortcutLabel(i.shortcut!, true))).toEqual(["↩", "⇧↩", "⌘C", "Space", "⌘P", "⌘O", "⌘⌫"]);
     expect(m.map((i) => shortcutLabel(i.shortcut!, false))).toEqual([
       "Enter",
       "Shift+Enter",
+      "Ctrl+C",
       "Space",
       "Ctrl+P",
       "Ctrl+O",
@@ -94,6 +100,7 @@ describe("shortcut labels", () => {
     expect(m.map((i) => ariaShortcut(i.shortcut!, false))).toEqual([
       "Enter",
       "Shift+Enter",
+      "Control+C",
       "Space",
       "Control+P",
       "Control+O",
@@ -134,15 +141,15 @@ describe("opening from the keyboard", () => {
 });
 
 describe("keys while the menu is open", () => {
-  const m = rowMenu(url, ctx); // 0 paste, 1 copy, 2 |, 3 expand, 4 pin, 5 |, 6 open, 7 |, 8 delete
+  const m = rowMenu(url, ctx); // 0 paste, 1 plain, 2 copy, 3 |, 4 expand, 5 pin, 6 |, 7 open, 8 |, 9 delete
   it("↑ / ↓ wrap and skip separators; nothing highlighted yet → first / last", () => {
     expect(menuKey(key("ArrowDown"), m, -1, false)).toEqual({ type: "focus", index: 0 });
-    expect(menuKey(key("ArrowUp"), m, -1, false)).toEqual({ type: "focus", index: 8 });
-    expect(menuKey(key("ArrowDown"), m, 1, false)).toEqual({ type: "focus", index: 3 });
-    expect(menuKey(key("ArrowDown"), m, 8, false)).toEqual({ type: "focus", index: 0 });
-    expect(menuKey(key("ArrowUp"), m, 0, false)).toEqual({ type: "focus", index: 8 });
-    expect(menuKey(key("Home"), m, 6, false)).toEqual({ type: "focus", index: 0 });
-    expect(menuKey(key("End"), m, 0, false)).toEqual({ type: "focus", index: 8 });
+    expect(menuKey(key("ArrowUp"), m, -1, false)).toEqual({ type: "focus", index: 9 });
+    expect(menuKey(key("ArrowDown"), m, 2, false)).toEqual({ type: "focus", index: 4 });
+    expect(menuKey(key("ArrowDown"), m, 9, false)).toEqual({ type: "focus", index: 0 });
+    expect(menuKey(key("ArrowUp"), m, 0, false)).toEqual({ type: "focus", index: 9 });
+    expect(menuKey(key("Home"), m, 7, false)).toEqual({ type: "focus", index: 0 });
+    expect(menuKey(key("End"), m, 0, false)).toEqual({ type: "focus", index: 9 });
   });
   it("disabled items are skipped and never run", () => {
     const e = editMenu({ hasSelection: false, editable: true, copyable: true, hasText: true });
@@ -150,10 +157,15 @@ describe("keys while the menu is open", () => {
     expect(menuKey(key("ArrowUp"), e, 2, false)).toEqual({ type: "focus", index: 4 });
     expect(menuKey(key("t"), e, -1, false)).toEqual({ type: "ignore" });
     expect(menuKey(key("x", { ctrl: true }), e, -1, false)).toEqual({ type: "ignore" });
+    // An image's "書式なしで貼り付け": skipped by ↓, not run by T or Shift+Enter.
+    const im = rowMenu(image, ctx);
+    expect(menuKey(key("ArrowDown"), im, 0, false)).toEqual({ type: "focus", index: 2 });
+    expect(menuKey(key("t"), im, -1, false)).toEqual({ type: "ignore" });
+    expect(menuKey(key("Enter", { shift: true }), im, 0, false)).toEqual({ type: "ignore" });
   });
   it("Enter / Space run the highlighted item", () => {
-    expect(menuKey(key("Enter"), m, 4, false)).toEqual({ type: "run", index: 4 });
-    expect(menuKey(key(" "), m, 6, false)).toEqual({ type: "run", index: 6 });
+    expect(menuKey(key("Enter"), m, 5, false)).toEqual({ type: "run", index: 5 });
+    expect(menuKey(key(" "), m, 7, false)).toEqual({ type: "run", index: 7 });
     expect(menuKey(key("Enter"), m, -1, false)).toEqual({ type: "ignore" });
   });
   it("Esc / Tab close", () => {
@@ -162,22 +174,26 @@ describe("keys while the menu is open", () => {
   });
   it("mnemonics, also while an IME turns letters into Process", () => {
     expect(menuKey(key("p"), m, -1, false)).toEqual({ type: "run", index: 0 });
-    expect(menuKey(key("C", { shift: true }), m, -1, false)).toEqual({ type: "run", index: 1 });
-    expect(menuKey(key("i"), m, -1, true)).toEqual({ type: "run", index: 4 });
-    expect(menuKey(key("o", { alt: true }), m, -1, false)).toEqual({ type: "run", index: 6 });
-    expect(menuKey(key("Process", { code: "KeyD" }), m, -1, false)).toEqual({ type: "run", index: 8 });
+    expect(menuKey(key("t"), m, -1, false)).toEqual({ type: "run", index: 1 });
+    expect(menuKey(key("C", { shift: true }), m, -1, false)).toEqual({ type: "run", index: 2 });
+    expect(menuKey(key("i"), m, -1, true)).toEqual({ type: "run", index: 5 });
+    expect(menuKey(key("o", { alt: true }), m, -1, false)).toEqual({ type: "run", index: 7 });
+    expect(menuKey(key("Process", { code: "KeyD" }), m, -1, false)).toEqual({ type: "run", index: 9 });
+    expect(menuKey(key("Process", { code: "KeyT" }), m, -1, false)).toEqual({ type: "run", index: 1 });
     expect(menuKey(key("z"), m, -1, false)).toEqual({ type: "ignore" });
   });
   it("the items' own shortcuts work inside the menu", () => {
-    expect(menuKey(key("p", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 4 });
-    expect(menuKey(key("p", { meta: true }), m, 0, true)).toEqual({ type: "run", index: 4 });
+    expect(menuKey(key("p", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 5 });
+    expect(menuKey(key("p", { meta: true }), m, 0, true)).toEqual({ type: "run", index: 5 });
     // ⌘P is not Ctrl+P on macOS (and vice versa)
     expect(menuKey(key("p", { ctrl: true }), m, 0, true)).toEqual({ type: "ignore" });
-    expect(menuKey(key("Backspace", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 8 });
-    expect(menuKey(key("o", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 6 });
-    expect(menuKey(key("Enter", { shift: true }), m, 4, false)).toEqual({ type: "run", index: 1 });
+    expect(menuKey(key("Backspace", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 9 });
+    expect(menuKey(key("o", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 7 });
+    expect(menuKey(key("Enter", { shift: true }), m, 5, false)).toEqual({ type: "run", index: 1 });
+    expect(menuKey(key("c", { ctrl: true }), m, 0, false)).toEqual({ type: "run", index: 2 });
+    expect(menuKey(key("c", { meta: true }), m, 0, true)).toEqual({ type: "run", index: 2 });
     const searching = rowMenu(url, { expanded: false, query: "ex" });
-    expect(menuKey(key("ArrowDown", { ctrl: true }), searching, 0, false)).toEqual({ type: "run", index: 3 });
+    expect(menuKey(key("ArrowDown", { ctrl: true }), searching, 0, false)).toEqual({ type: "run", index: 4 });
   });
   it("other keys are swallowed (list shortcuts are suspended)", () => {
     expect(menuKey(key("1", { ctrl: true }), m, 0, false)).toEqual({ type: "ignore" });

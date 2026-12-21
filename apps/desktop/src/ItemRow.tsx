@@ -79,7 +79,17 @@ function TextBody({ item, query }: { item: Item; query: string }) {
           ↵ {lines}
         </span>
       )}
+      {item.rich && <FormatChip />}
     </>
+  );
+}
+
+/** Marks a text kept with its formatting (Enter pastes it so; Shift+Enter as plain text). */
+function FormatChip() {
+  return (
+    <span className="chip-fmt" aria-label="書式付き" title="書式付きで記録（⇧↵ で書式なし）">
+      書式
+    </span>
   );
 }
 
@@ -93,6 +103,12 @@ function TextSummary({ item }: { item: Item }) {
         <>
           <span className="image-sep">·</span>
           {lines.toLocaleString()} 行
+        </>
+      )}
+      {item.rich && (
+        <>
+          <span className="image-sep">·</span>
+          書式付き
         </>
       )}
     </span>
@@ -245,7 +261,7 @@ export const ItemRow = memo(function ItemRow({
 
   const title = image
     ? imageLabel(image)
-    : `${item.charCount.toLocaleString()} 文字${lineCount(item) > 1 ? ` · ${lineCount(item)} 行` : ""}`;
+    : `${item.charCount.toLocaleString()} 文字${lineCount(item) > 1 ? ` · ${lineCount(item)} 行` : ""}${item.rich ? " · 書式付き" : ""}`;
 
   return (
     <li

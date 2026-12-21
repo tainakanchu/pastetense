@@ -4,6 +4,8 @@
 //! - `clipboard_marker()`: whether the source app marked the copy as password/transient/excluded
 //!   (see `markers` for which of those may be held in memory)
 //! - `write_concealed(text)`: put text on the clipboard with the same "do not record" markers
+//! - `read_formats()`: HTML / RTF next to the text (see `crate::formats`; each within its size limit)
+//! - `write_rich(text, formats)`: text plus its HTML / RTF in one clipboard write
 //! - `has_image()`: cheap check (type list only) whether the clipboard may hold an image
 //! - `read_image()`: the clipboard image, preferably as the source's own PNG (no decode here)
 //! - `write_image(png)`: put an image on the clipboard

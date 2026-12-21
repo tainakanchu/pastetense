@@ -2,6 +2,7 @@ mod apps;
 mod atrest;
 mod commands;
 mod db;
+mod formats;
 mod hold;
 mod images;
 mod panel;

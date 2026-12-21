@@ -14,10 +14,10 @@ const item: Item = {
   charCount: 5,
 };
 
-const render = (expanded: boolean, selected = false) =>
+const render = (expanded: boolean, selected = false, it: Item = item) =>
   renderToStaticMarkup(
     createElement(ItemRow, {
-      item,
+      item: it,
       index: 0,
       domId: "opt-i7",
       selected,
@@ -46,5 +46,21 @@ describe("ItemRow expand button", () => {
 
   it("a collapsed row has no fixed height (nothing grows by itself)", () => {
     expect(render(false, true)).not.toContain("height:");
+  });
+});
+
+describe("ItemRow formatting chip", () => {
+  it("only on texts kept with formatting", () => {
+    expect(render(false)).not.toContain("chip-fmt");
+    const rich = render(false, false, { ...item, rich: true });
+    expect(rich).toContain('class="chip-fmt"');
+    expect(rich).toContain('aria-label="書式付き"');
+    expect(rich).toContain(">書式</span>");
+    expect(rich).toContain("5 文字 · 書式付き");
+  });
+  it("expanded: in the summary instead", () => {
+    const open = render(true, true, { ...item, rich: true });
+    expect(open).not.toContain("chip-fmt");
+    expect(open).toContain("書式付き");
   });
 });

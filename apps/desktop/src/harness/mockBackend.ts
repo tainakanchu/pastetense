@@ -11,6 +11,7 @@ import type {
   PairJoin,
   PairRequest,
   PanelView,
+  PasteMode,
   Settings,
   SourceApp,
   SyncStatus,
@@ -33,6 +34,9 @@ const PINNED: [number, string][] = [
   [9 * DAY, "〒150-0002 東京都渋谷区渋谷2-21-1 渋谷ヒカリエ 11F"],
   [12 * DAY, "git log --oneline --graph --decorate -20"],
 ];
+
+/** Seeds copied with formatting (a browser, a chat app, an editor, a mailer): the "書式" chip. */
+const RICH_AGES = new Set([6 * MIN, 9 * MIN, 64 * MIN, 90 * MIN, 6 * HOUR]);
 
 const SEEDS: Seed[] = [
   [2 * MIN, "https://github.com/tauri-apps/tauri/issues/9287"],
@@ -71,6 +75,8 @@ const SEEDS: Seed[] = [
 const isReason = (v: string): v is HoleReason => (REASONS as string[]).includes(v);
 
 let pastes = 0;
+/** The mode of the last paste (harness checks of the paste keys). */
+let lastMode: PasteMode | null = null;
 let nextItemId = 1;
 let nextHoleId = 1;
 let items: Item[] = [];
@@ -78,7 +84,7 @@ let holes: Hole[] = [];
 /** Full texts (items only carry a preview, like the real backend). */
 const fullText = new Map<number, string>();
 
-function makeItem(text: string, at: number, pinned = false): Item {
+function makeItem(text: string, at: number, pinned = false, rich = false): Item {
   fullText.set(nextItemId, text);
   return {
     kind: "item",
@@ -89,6 +95,7 @@ function makeItem(text: string, at: number, pinned = false): Item {
     pinned,
     charCount: Array.from(text).length,
     lineCount: text.split("\n").length,
+    ...(rich ? { rich: true } : {}),
   };
 }
 
@@ -159,7 +166,7 @@ function seed() {
   for (const [ago, text] of PINNED) items.push(makeItem(text, now - ago, true));
   for (const [ago, v] of SEEDS) {
     if (isReason(v)) holes.push({ kind: "hole", id: `h${nextHoleId++}`, at: now - ago, reason: v });
-    else items.push(makeItem(v, now - ago));
+    else items.push(makeItem(v, now - ago, false, RICH_AGES.has(ago)));
   }
   if (scenario === "images") {
     for (const [ago, name] of IMAGES) items.push(makeImage(name, now - ago));
@@ -354,17 +361,18 @@ export const mockBackend: Backend = {
   clipboardText: () => delay(mockClipboard, 10),
   pasteItem: (id, mode) => {
     pastes++;
+    lastMode = mode;
     const it = items.find((i) => i.id === id);
     if (it) it.lastUsedAt = Date.now();
     emitHistory();
     return delay({
-      pasted: mode === "paste" && axTrusted,
-      message: mode === "paste" && !axTrusted ? "コピーしました（自動ペーストには権限が必要です）" : null,
+      pasted: mode !== "copy" && axTrusted,
+      message: mode !== "copy" && !axTrusted ? "コピーしました（自動ペーストには権限が必要です）" : null,
     });
   },
   pasteHeld: (holeId, mode) => {
     if (!held.has(holeId)) return Promise.reject(new Error("保持期間が終わりました"));
-    return delay({ pasted: mode === "paste" && axTrusted, message: null });
+    return delay({ pasted: mode !== "copy" && axTrusted, message: null });
   },
   togglePin: (id) => {
     const it = items.find((i) => i.id === id);
@@ -524,6 +532,9 @@ export const mockControls = {
   /** How many times an item was pasted / copied (checks that a click did not paste). */
   get pastes() {
     return pastes;
+  },
+  get lastMode() {
+    return lastMode;
   },
   addHole(reason: HoleReason = "concealed") {
     const hole: Hole = { kind: "hole", id: `h${nextHoleId++}`, at: Date.now(), reason };

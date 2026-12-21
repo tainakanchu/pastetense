@@ -8,8 +8,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSBitmapImageFileType, NSBitmapImageRep, NSPasteboard,
-    NSPasteboardItem, NSPasteboardTypePNG, NSPasteboardTypeTIFF, NSPasteboardWriting,
-    NSRunningApplication, NSWorkspace,
+    NSPasteboardItem, NSPasteboardTypeHTML, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboardTypeString, NSPasteboardTypeTIFF, NSPasteboardWriting, NSRunningApplication,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSDistributedNotificationCenter, NSNotification, NSNumber,
@@ -20,6 +21,7 @@ use zeroize::Zeroizing;
 
 use super::markers::{classify_mac, Marker};
 use super::{SessionCallback, Snapshot, Snapshotted};
+use crate::formats::{Formats, MAX_FORMAT_BYTES};
 use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
@@ -77,6 +79,61 @@ pub fn read_image() -> Option<ClipImage> {
         let png =
             unsafe { rep.representationUsingType_properties(NSBitmapImageFileType::PNG, &props) }?;
         Some(ClipImage::Png(png.to_vec()))
+    })
+}
+
+/// `public.html` / `public.rtf` next to the text, each when listed and
+/// within the size limit (the length is checked before copying the data).
+pub fn read_formats() -> Formats {
+    autoreleasepool(|_| {
+        let pb = NSPasteboard::generalPasteboard();
+        let Some(types) = pb.types() else {
+            return Formats::default();
+        };
+        let read = |t: &objc2_app_kit::NSPasteboardType| {
+            if !types.iter().any(|x| &*x == t) {
+                return None;
+            }
+            let data = pb.dataForType(t)?;
+            (data.length() <= MAX_FORMAT_BYTES).then(|| data.to_vec())
+        };
+        // SAFETY: framework-provided constant names.
+        let (html, rtf) = unsafe { (NSPasteboardTypeHTML, NSPasteboardTypeRTF) };
+        Formats::new(read(html), read(rtf))
+    })
+}
+
+/// One pasteboard item with the text, its HTML and its RTF (whichever exist),
+/// written in one go.
+pub fn write_rich(text: &str, formats: &Formats) -> Result<(), String> {
+    autoreleasepool(|_| {
+        // SAFETY: framework-provided constant names.
+        let (string, html, rtf) = unsafe {
+            (
+                NSPasteboardTypeString,
+                NSPasteboardTypeHTML,
+                NSPasteboardTypeRTF,
+            )
+        };
+        let item = NSPasteboardItem::new();
+        if !item.setString_forType(&NSString::from_str(text), string) {
+            return Err("テキストを書き込めません".to_string());
+        }
+        if let Some(h) = &formats.html {
+            item.setData_forType(&NSData::with_bytes(h), html);
+        }
+        if let Some(r) = &formats.rtf {
+            item.setData_forType(&NSData::with_bytes(r), rtf);
+        }
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let writer: Retained<ProtocolObject<dyn NSPasteboardWriting>> =
+            ProtocolObject::from_retained(item);
+        if pb.writeObjects(&NSArray::from_retained_slice(&[writer])) {
+            Ok(())
+        } else {
+            Err("テキストを書き込めません".to_string())
+        }
     })
 }
 

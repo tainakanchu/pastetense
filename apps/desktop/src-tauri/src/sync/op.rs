@@ -18,6 +18,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::formats::Formats;
+
 /// Remote clocks further ahead than this do not advance the local clock.
 pub const MAX_DRIFT_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -129,6 +131,13 @@ pub enum OpKind {
         text: String,
         /// Wall-clock ms of the use (max-register; normally the HLC wall time).
         used: i64,
+        /// The formatting of the copy (0.1.7+). `Some` (empty for a plain copy)
+        /// sets the item's formats if newer than the last formats received
+        /// (last-writer-wins by HLC among Adds that carry them); `None` (older
+        /// devices, or text + formats over `SYNC_MAX_TEXT_BYTES`) leaves them
+        /// alone. Devices before 0.1.7 ignore the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fmt: Option<Formats>,
     },
     /// Capture / re-use of an image. `id` is the image's content key
     /// (`images::content_key`); the PNG is the blob `Keys::blob_id(id)`.
@@ -182,6 +191,9 @@ impl Op {
         match &self.kind {
             OpKind::Add { id, text, .. } if item_id(text) != *id => {
                 Err("add: id does not match text".into())
+            }
+            OpKind::Add { fmt: Some(f), .. } if !f.within_limits() => {
+                Err("add: formats over the size limit".into())
             }
             OpKind::AddImage {
                 id, w, h, bytes, ..
@@ -283,6 +295,8 @@ impl ItemState {
                     id: id.into(),
                     text: text.into(),
                     used: self.used_at,
+                    // Added by the caller (`store::queue_snapshot`), which knows the formats.
+                    fmt: None,
                 },
             }),
             (Some((hlc, true)), Some(Content::Image { w, h, bytes })) => ops.push(Op {
@@ -361,6 +375,7 @@ pub mod tests {
                 id: item_id(text),
                 text: text.into(),
                 used: h.wall as i64,
+                fmt: None,
             },
             hlc: h,
         }
@@ -579,6 +594,99 @@ pub mod tests {
             *text = "tampered".into();
         }
         assert!(bad.validate().is_err());
+    }
+
+    /// `Op` exactly as devices before 0.1.7 (0.1.5 / 0.1.6) define it.
+    mod v016 {
+        use super::super::Hlc;
+        use serde::Deserialize;
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        #[serde(tag = "k", rename_all = "lowercase")]
+        pub enum OpKind {
+            Add {
+                id: String,
+                text: String,
+                used: i64,
+            },
+            #[serde(rename = "img")]
+            AddImage {
+                id: String,
+                w: u32,
+                h: u32,
+                bytes: i64,
+                used: i64,
+            },
+            Pin {
+                id: String,
+                pinned: bool,
+            },
+            Delete {
+                id: String,
+            },
+        }
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        pub struct Op {
+            pub hlc: Hlc,
+            #[serde(flatten)]
+            pub kind: OpKind,
+        }
+    }
+
+    #[test]
+    fn formats_travel_and_older_devices_ignore_them() {
+        let mut op = add("rich", hlc(7, 1, "0123456789abcdef"));
+        if let OpKind::Add { fmt, .. } = &mut op.kind {
+            *fmt = Some(Formats::new(
+                Some(b"<b>rich</b>".to_vec()),
+                Some(b"{\\rtf1 rich}".to_vec()),
+            ));
+        }
+        let json = serde_json::to_string(&op).unwrap();
+        assert!(json.contains(r#""fmt":{"html":"#), "{json}");
+        let back: Op = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, op);
+        assert!(back.validate().is_ok());
+
+        // A 0.1.6 device reads the same JSON as a plain Add (unknown field ignored).
+        let old: v016::Op = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            old.kind,
+            v016::OpKind::Add {
+                id: item_id("rich"),
+                text: "rich".into(),
+                used: 7
+            }
+        );
+        // ...also inside a sealed envelope, as it receives ops.
+        let keys = crate::sync::crypto::Keys::from_master(&[7u8; 32]);
+        let env = keys.seal("0123456789abcdef", 3, &op).unwrap();
+        assert_eq!(keys.open(&env).unwrap(), op);
+
+        // A 0.1.6 op (no `fmt`) is read here as "formats unknown"; a plain
+        // copy from 0.1.7 says so explicitly (`{}`).
+        let plain = add("rich", hlc(8, 0, "aa"));
+        let old_json = serde_json::to_string(&plain).unwrap();
+        assert!(!old_json.contains("fmt"), "{old_json}");
+        assert_eq!(serde_json::from_str::<Op>(&old_json).unwrap(), plain);
+        let explicit = r#"{"hlc":"00000000000800000000aa","k":"add","id":"ID","text":"rich","used":8,"fmt":{}}"#
+            .replace("ID", &item_id("rich"));
+        match serde_json::from_str::<Op>(&explicit).unwrap().kind {
+            OpKind::Add { fmt, .. } => assert_eq!(fmt, Some(Formats::default())),
+            other => panic!("{other:?}"),
+        }
+        assert!(serde_json::from_str::<v016::Op>(&explicit).is_ok());
+
+        // Formats over the limit are refused like a tampered op.
+        let mut big = op.clone();
+        if let OpKind::Add { fmt, .. } = &mut big.kind {
+            *fmt = Some(Formats {
+                html: Some(vec![b'a'; crate::formats::MAX_FORMAT_BYTES + 1]),
+                rtf: None,
+            });
+        }
+        assert!(big.validate().is_err());
     }
 
     pub const IMG: &str = "00112233445566778899aabbccddeeff";

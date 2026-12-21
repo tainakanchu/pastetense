@@ -8,7 +8,7 @@ import { isImageItem, isItem, isPlugged, urlParts } from "./entries";
 import type { KeyLike } from "./expand";
 import { toggleLabel } from "./expand";
 
-export type RowAction = "paste" | "copy" | "toggleExpand" | "togglePin" | "openUrl" | "delete";
+export type RowAction = "paste" | "plain" | "copy" | "toggleExpand" | "togglePin" | "openUrl" | "delete";
 export type EditAction = "cut" | "copyText" | "pasteText" | "selectAll";
 export type MenuAction = RowAction | EditAction;
 
@@ -74,8 +74,11 @@ export interface RowMenuContext {
 }
 
 /**
- * Items of a row's menu, in groups: paste / copy | expand / pin | open | delete.
- * Plugged holes: paste / copy only. Plain holes have no menu (empty list).
+ * Items of a row's menu, in groups: paste / plain paste / copy | expand / pin
+ * | open | delete. "書式なしで貼り付け" (T, as Office's "テキストのみ保持") is
+ * shown but disabled for images, which have no formatting (Shift+Enter
+ * pastes an image as is). Plugged holes (plain text anyway): paste / copy
+ * only. Plain holes have no menu (empty list).
  */
 export function rowMenu(entry: Entry | undefined, ctx: RowMenuContext): MenuEntry[] {
   const paste: MenuItem = { kind: "item", action: "paste", label: "貼り付け", mnemonic: "P", shortcut: { key: "Enter" } };
@@ -84,12 +87,21 @@ export function rowMenu(entry: Entry | undefined, ctx: RowMenuContext): MenuEntr
     action: "copy",
     label: "コピーのみ",
     mnemonic: "C",
-    shortcut: { key: "Enter", shift: true },
+    shortcut: { key: "c", mod: true },
   };
   if (isPlugged(entry)) return [paste, copy];
   if (!isItem(entry)) return [];
+  const plain: MenuItem = {
+    kind: "item",
+    action: "plain",
+    label: "書式なしで貼り付け",
+    mnemonic: "T",
+    shortcut: { key: "Enter", shift: true },
+    disabled: isImageItem(entry),
+  };
   const menu: MenuEntry[] = [
     paste,
+    plain,
     copy,
     SEP,
     {

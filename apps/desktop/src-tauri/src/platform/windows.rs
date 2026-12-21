@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 use super::markers::{classify_windows, HistoryFlag, Marker};
 use super::{SessionCallback, Snapshot, Snapshotted};
+use crate::formats::{self, Formats, MAX_FORMAT_BYTES};
 use crate::images::{self, ClipImage};
 
 pub fn change_count() -> Option<i64> {
@@ -110,6 +111,105 @@ pub fn read_image() -> Option<ClipImage> {
 /// arboard writes CF_DIBV5 and "PNG".
 pub fn write_image(png: &[u8]) -> Result<(), String> {
     super::arboard_write_image(png)
+}
+
+const CF_UNICODETEXT: u32 = 13;
+
+fn html_format() -> u32 {
+    // SAFETY: no preconditions; 0 on failure.
+    unsafe { RegisterClipboardFormatW(w!("HTML Format")) }
+}
+
+fn rtf_format() -> u32 {
+    // SAFETY: as above.
+    unsafe { RegisterClipboardFormatW(w!("Rich Text Format")) }
+}
+
+/// "HTML Format" (CF_HTML; its header is taken off, see `formats`) and
+/// "Rich Text Format", each when present and within the size limit (checked
+/// on the clipboard block before copying).
+pub fn read_formats() -> Formats {
+    let read = |format: u32| {
+        if !available(format) {
+            return None;
+        }
+        // CF_HTML carries a header of a few hundred bytes on top of the HTML.
+        with_clipboard_data(format, |b| {
+            (b.len() <= MAX_FORMAT_BYTES + 1024).then(|| b.to_vec())
+        })
+    };
+    let html = read(html_format()).and_then(|raw| formats::cf_html_extract(&raw));
+    let rtf = read(rtf_format()).map(formats::trim_rtf);
+    Formats::new(html, rtf)
+}
+
+/// Text (CF_UNICODETEXT), "HTML Format" and "Rich Text Format" in one
+/// clipboard transaction, so the target app can pick the richest it reads.
+pub fn write_rich(text: &str, f: &Formats) -> Result<(), String> {
+    let mut entries: Vec<(u32, Vec<u8>)> = Vec::with_capacity(3);
+    let wide: Vec<u8> = text
+        .encode_utf16()
+        .chain(Some(0))
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    entries.push((CF_UNICODETEXT, wide));
+    if let Some(html) = &f.html {
+        let format = html_format();
+        if format != 0 {
+            let mut data = formats::cf_html_wrap(html);
+            data.push(0);
+            entries.push((format, data));
+        }
+    }
+    if let Some(rtf) = &f.rtf {
+        let format = rtf_format();
+        if format != 0 {
+            let mut data = rtf.clone();
+            data.push(0);
+            entries.push((format, data));
+        }
+    }
+    if !open_clipboard() {
+        return Err("クリップボードを開けません".into());
+    }
+    let result = (|| {
+        // SAFETY: the clipboard is open.
+        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+        for (i, (format, bytes)) in entries.iter().enumerate() {
+            // The text is required; a format the system refuses is left out.
+            if let Err(e) = set_clipboard_bytes(*format, bytes) {
+                if i == 0 {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    })();
+    // SAFETY: opened above.
+    let _ = unsafe { CloseClipboard() };
+    result
+}
+
+/// Copies `bytes` into a fresh movable block and hands it to the clipboard
+/// (which must be open). The block is freed here if the system refuses it.
+fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+    // SAFETY: a fresh block of the right size, filled while locked; ownership
+    // passes to the system on success, else it is freed here.
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, bytes.len()).map_err(|e| e.to_string())?;
+        let ptr = GlobalLock(mem) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(mem));
+            return Err("GlobalLock failed".into());
+        }
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let _ = GlobalUnlock(mem);
+        if let Err(e) = SetClipboardData(format, Some(HANDLE(mem.0))) {
+            let _ = GlobalFree(Some(mem));
+            return Err(e.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Writes `text` marked as excluded from monitoring and from clipboard history,
@@ -208,23 +308,7 @@ pub fn restore(s: &Snapshot) -> Result<(), String> {
         // SAFETY: the clipboard is open.
         unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
         for (format, bytes) in s.items.iter().flatten() {
-            // SAFETY: a fresh movable block of the right size, filled while locked;
-            // ownership passes to the system on success, else it is freed here.
-            unsafe {
-                let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
-                    continue;
-                };
-                let ptr = GlobalLock(mem) as *mut u8;
-                if ptr.is_null() {
-                    let _ = GlobalFree(Some(mem));
-                    continue;
-                }
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
-                let _ = GlobalUnlock(mem);
-                if SetClipboardData(*format, Some(HANDLE(mem.0))).is_err() {
-                    let _ = GlobalFree(Some(mem));
-                }
-            }
+            let _ = set_clipboard_bytes(*format, bytes);
         }
         Ok(())
     })();

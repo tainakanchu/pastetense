@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::UpdaterExt;
 
 use crate::db::{self, Entry, Payload, Settings};
+use crate::formats::Formats;
 use crate::platform::Snapshotted;
 use crate::restore::{self, Written};
 use crate::state::AppState;
@@ -35,8 +36,58 @@ fn queued(state: &AppState, r: rusqlite::Result<impl Into<usize>>) {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum PasteMode {
+    /// Enter: with formatting, then the paste keystroke.
     Paste,
+    /// Shift+Enter: the text only (no HTML / RTF), then the paste keystroke.
+    /// Images and held secrets have no formatting: the same as `Paste`.
+    Plain,
+    /// ⌘C / Ctrl+C: onto the clipboard (with formatting) without pasting.
     Copy,
+}
+
+impl PasteMode {
+    /// Whether the paste keystroke is sent afterwards.
+    pub fn pastes(self) -> bool {
+        self != Self::Copy
+    }
+}
+
+/// Puts a text entry on the clipboard (abstracted for tests).
+pub(crate) trait TextWriter {
+    /// The text alone.
+    fn text(&mut self, text: &str) -> Result<(), String>;
+    /// The text with its HTML / RTF, in one write.
+    fn rich(&mut self, text: &str, formats: &Formats) -> Result<(), String>;
+}
+
+/// The system clipboard.
+pub(crate) struct OsWriter;
+
+impl TextWriter for OsWriter {
+    fn text(&mut self, text: &str) -> Result<(), String> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text))
+            .map_err(err)
+    }
+
+    fn rich(&mut self, text: &str, formats: &Formats) -> Result<(), String> {
+        platform::write_rich(text, formats)
+    }
+}
+
+/// Text plus whatever formatting it was copied with, unless `mode` is
+/// `Plain` or there is none (then the text alone, as before 0.1.7).
+pub(crate) fn write_text_entry(
+    w: &mut impl TextWriter,
+    text: &str,
+    formats: &Formats,
+    mode: PasteMode,
+) -> Result<(), String> {
+    if mode == PasteMode::Plain || formats.is_empty() {
+        w.text(text)
+    } else {
+        w.rich(text, formats)
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -165,7 +216,7 @@ pub async fn paste_item(
         let now = now_ms();
         db::touch(&conn, id, now).map_err(err)?;
         match &payload {
-            Payload::Text(text) => queued(&state, sync_store::record_add(&conn, text, now)),
+            Payload::Text { text, .. } => queued(&state, sync_store::record_add(&conn, text, now)),
             // Only with image sync on (otherwise images stay local).
             Payload::Image { key } => queued(&state, sync_store::record_add_image(&conn, key, now)),
         }
@@ -174,12 +225,11 @@ pub async fn paste_item(
     let snapshot = snapshot_for_restore(&state, mode);
     let mut text_hash = None;
     match payload {
-        Payload::Text(text) => {
+        Payload::Text { text, formats } => {
             let hash = db::hash_text(&text);
             text_hash = Some(hash);
             state.mark_self_write(hash);
-            arboard::Clipboard::new()
-                .and_then(|mut cb| cb.set_text(text))
+            write_text_entry(&mut OsWriter, &text, &formats, mode)
                 .map_err(|e| format!("クリップボードに書き込めません: {e}"))?;
         }
         Payload::Image { key } => {
@@ -305,7 +355,7 @@ async fn finish_paste(
     // may still let it through while AXIsProcessTrusted() reports false. If
     // the OS drops it, the item is still on the clipboard (= copy only).
     let trusted = platform::accessibility_trusted(false);
-    let send_keys = mode == PasteMode::Paste;
+    let send_keys = mode.pastes();
     let worker_app = app.clone();
     let pasted = tauri::async_runtime::spawn_blocking(move || {
         panel::hide_restore_and_paste(&worker_app, send_keys)
@@ -658,7 +708,47 @@ pub async fn install_update(app: AppHandle) -> CmdResult<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_http_url;
+    use super::*;
+
+    /// Records what would have been written.
+    #[derive(Default)]
+    struct FakeWriter {
+        writes: Vec<(String, Option<Formats>)>,
+    }
+
+    impl TextWriter for FakeWriter {
+        fn text(&mut self, text: &str) -> Result<(), String> {
+            self.writes.push((text.into(), None));
+            Ok(())
+        }
+        fn rich(&mut self, text: &str, formats: &Formats) -> Result<(), String> {
+            self.writes.push((text.into(), Some(formats.clone())));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn rich_and_plain_writes() {
+        let f = Formats::new(Some(b"<b>x</b>".to_vec()), Some(b"{\\rtf1 x}".to_vec()));
+        let mut w = FakeWriter::default();
+        write_text_entry(&mut w, "x", &f, PasteMode::Paste).unwrap();
+        write_text_entry(&mut w, "x", &f, PasteMode::Copy).unwrap();
+        write_text_entry(&mut w, "x", &f, PasteMode::Plain).unwrap();
+        write_text_entry(&mut w, "y", &Formats::default(), PasteMode::Paste).unwrap();
+        assert_eq!(
+            w.writes,
+            [
+                ("x".to_string(), Some(f.clone())),
+                ("x".to_string(), Some(f.clone())),
+                ("x".to_string(), None),
+                ("y".to_string(), None),
+            ]
+        );
+        assert!(PasteMode::Paste.pastes() && PasteMode::Plain.pastes());
+        assert!(!PasteMode::Copy.pastes());
+        let modes: Vec<PasteMode> = serde_json::from_str(r#"["paste","plain","copy"]"#).unwrap();
+        assert_eq!(modes, [PasteMode::Paste, PasteMode::Plain, PasteMode::Copy]);
+    }
 
     #[test]
     fn opens_only_plain_http_urls() {

@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 
 use crate::apps::{App, AppFilter};
 use crate::db::{self, Hole, HoleReason, NewImage, Saved};
+use crate::formats::Formats;
 use crate::hold::{Held, SecretHold};
 use crate::images::{self, ImageStore};
 use crate::platform::{self, Marker};
@@ -150,11 +151,21 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
                 if state.take_self_write(hash) {
                     continue;
                 }
+                let mut formats = formats_for(&mut clip, &text);
+                // The clipboard changed while reading: keep the text, not
+                // formatting that may belong to the next copy.
+                if has_counter && platform::change_count() != count {
+                    formats = Formats::default();
+                }
                 let conn = state.db();
                 let r = ingest(
                     &conn,
                     &mut lock(&gate),
-                    Observed::Text { text: &text, hash },
+                    Observed::Text {
+                        text: &text,
+                        hash,
+                        formats: &formats,
+                    },
                     max_items,
                     now_ms(),
                 );
@@ -176,6 +187,8 @@ pub(crate) trait ClipSource {
     fn marker(&mut self) -> Marker;
     /// The text content.
     fn read_text(&mut self) -> Option<String>;
+    /// HTML / RTF next to the text (each within `formats::MAX_FORMAT_BYTES`).
+    fn read_formats(&mut self) -> Formats;
 }
 
 /// The real clipboard. arboard is opened lazily and kept.
@@ -199,6 +212,19 @@ impl ClipSource for OsClip {
         }
         self.clipboard.as_mut()?.get_text().ok()
     }
+
+    fn read_formats(&mut self) -> Formats {
+        platform::read_formats()
+    }
+}
+
+/// The formatting of a text copy that will be stored. Not read at all for a
+/// text that becomes a hole (too large, blank).
+pub(crate) fn formats_for(src: &mut impl ClipSource, text: &str) -> Formats {
+    if skip_reason(text).is_some() {
+        return Formats::default();
+    }
+    src.read_formats()
 }
 
 /// Recent writes of our own (paste from history, held secret, restore).
@@ -463,6 +489,8 @@ pub(crate) enum Observed<'a> {
     Text {
         text: &'a str,
         hash: i64,
+        /// HTML / RTF of the copy (empty for plain text).
+        formats: &'a Formats,
     },
     /// Not recorded for a reason found without storing anything (image over the
     /// limits; blank text next to a missing image). `hash` merges repeats.
@@ -536,11 +564,15 @@ pub(crate) fn ingest(
         Observed::Concealed => (HoleReason::Concealed, None),
         Observed::Excluded => (HoleReason::Excluded, None),
         Observed::Skipped(reason, hash) => (reason, hash),
-        Observed::Text { text, hash } => match skip_reason(text) {
+        Observed::Text {
+            text,
+            hash,
+            formats,
+        } => match skip_reason(text) {
             Some(reason) => (reason, Some(hash)),
             None => {
                 gate.reset();
-                let saved = db::save(conn, text, now)?;
+                let saved = db::save_rich(conn, text, formats, now)?;
                 // Sync bookkeeping must never block capturing.
                 let queued = match sync::store::record_add(conn, text, now) {
                     Ok(q) => q,
@@ -605,10 +637,16 @@ pub(crate) fn capture_concealed(
 mod tests {
     use super::*;
 
+    const PLAIN: &Formats = &Formats {
+        html: None,
+        rtf: None,
+    };
+
     fn text(t: &str) -> Observed<'_> {
         Observed::Text {
             text: t,
             hash: db::hash_text(t),
+            formats: PLAIN,
         }
     }
 
@@ -729,6 +767,8 @@ mod tests {
         text: Option<String>,
         markers_read: usize,
         texts_read: usize,
+        formats: Formats,
+        formats_read: usize,
     }
 
     impl FakeClip {
@@ -742,6 +782,8 @@ mod tests {
                 text: Some(text.into()),
                 markers_read: 0,
                 texts_read: 0,
+                formats: Formats::default(),
+                formats_read: 0,
             }
         }
     }
@@ -757,6 +799,10 @@ mod tests {
         fn read_text(&mut self) -> Option<String> {
             self.texts_read += 1;
             self.text.clone()
+        }
+        fn read_formats(&mut self) -> Formats {
+            self.formats_read += 1;
+            self.formats.clone()
         }
     }
 
@@ -861,6 +907,121 @@ mod tests {
             Look::Plain
         ));
         assert_eq!(apps.recent().len(), 3, "TextEdit, other, vault");
+        // Concealed / excluded copies never get as far as their formatting.
+        assert_eq!(
+            pw.formats_read + skip.formats_read + ours.formats_read + unknown.formats_read,
+            0
+        );
+    }
+
+    // ------------------------------------------------------------ formats
+
+    fn rich(html: &str) -> Formats {
+        Formats::new(Some(html.as_bytes().to_vec()), Some(b"{\\rtf1 x}".to_vec()))
+    }
+
+    fn capture(c: &Connection, g: &mut HoleGate, clip: &mut FakeClip, now: i64) -> Outcome {
+        let t = clip.read_text().unwrap();
+        let formats = formats_for(clip, &t);
+        let observed = Observed::Text {
+            text: &t,
+            hash: db::hash_text(&t),
+            formats: &formats,
+        };
+        ingest(c, g, observed, 100, now).unwrap()
+    }
+
+    #[test]
+    fn text_is_captured_with_its_formatting() {
+        let c = db::open_in_memory().unwrap();
+        sync::store::set_emitting(&c, true).unwrap();
+        let mut g = HoleGate::default();
+        let mut clip = FakeClip::new(None, Marker::None, "Hello world");
+        clip.formats = rich("<b>Hello</b> world");
+        assert!(matches!(
+            look(&mut clip, &filter(&[]), false, NOT_OWN),
+            Look::Plain
+        ));
+        assert!(matches!(
+            capture(&c, &mut g, &mut clip, 1),
+            Outcome::Saved { .. }
+        ));
+        let item = &db::list(&c, "", 10).unwrap()[0];
+        assert!(item.rich);
+        assert_eq!(item.preview, "Hello world", "previews stay plain");
+        let v = serde_json::to_value(item).unwrap();
+        assert_eq!(v["rich"], true);
+        assert_eq!(
+            db::payload(&c, item.id).unwrap(),
+            Some(db::Payload::Text {
+                text: "Hello world".into(),
+                formats: rich("<b>Hello</b> world"),
+            })
+        );
+        // Search is the text only (not the markup).
+        assert_eq!(db::list(&c, "Hello", 10).unwrap().len(), 1);
+        assert!(db::list(&c, "<b>", 10).unwrap().is_empty());
+
+        // Same text again with other formatting: one item, newest formats.
+        let mut again = FakeClip::new(None, Marker::None, "Hello world");
+        again.formats = Formats::new(Some(b"<i>Hello world</i>".to_vec()), None);
+        capture(&c, &mut g, &mut again, 2);
+        let items = db::list(&c, "", 10).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].last_used_at, 2);
+        assert_eq!(
+            db::formats(&c, items[0].id).unwrap(),
+            Formats::new(Some(b"<i>Hello world</i>".to_vec()), None)
+        );
+        // ...and as a plain copy: the newest copy had none.
+        let mut plain = FakeClip::new(None, Marker::None, "Hello world");
+        capture(&c, &mut g, &mut plain, 3);
+        let item = &db::list(&c, "", 10).unwrap()[0];
+        assert!(!item.rich);
+        assert!(serde_json::to_value(item).unwrap().get("rich").is_none());
+        // Deleting the item takes its formats along.
+        let mut back = FakeClip::new(None, Marker::None, "Hello world");
+        back.formats = rich("<u>x</u>");
+        capture(&c, &mut g, &mut back, 4);
+        let id = db::list(&c, "", 10).unwrap()[0].id;
+        db::delete(&c, id).unwrap();
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM item_formats", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn formatting_is_not_read_for_holes_and_is_capped() {
+        let c = db::open_in_memory().unwrap();
+        let mut g = HoleGate::default();
+        let mut blank = FakeClip::new(None, Marker::None, "  \n ");
+        blank.formats = rich("<p> </p>");
+        assert!(matches!(
+            capture(&c, &mut g, &mut blank, 1),
+            Outcome::Hole(_)
+        ));
+        assert_eq!(blank.formats_read, 0);
+        let big = "x".repeat(db::MAX_TEXT_BYTES + 1);
+        let mut large = FakeClip::new(None, Marker::None, &big);
+        assert!(matches!(
+            capture(&c, &mut g, &mut large, 2),
+            Outcome::Hole(_)
+        ));
+        assert_eq!(large.formats_read, 0);
+
+        // A format over 1 MB is dropped; the text and the other format stay.
+        let mut huge = FakeClip::new(None, Marker::None, "table");
+        huge.formats = Formats::new(
+            Some(vec![b'<'; crate::formats::MAX_FORMAT_BYTES + 1]),
+            Some(b"{\\rtf1 table}".to_vec()),
+        );
+        capture(&c, &mut g, &mut huge, 3);
+        let id = db::list(&c, "", 10).unwrap()[0].id;
+        assert_eq!(
+            db::formats(&c, id).unwrap(),
+            Formats::new(None, Some(b"{\\rtf1 table}".to_vec()))
+        );
     }
 
     const SECRET: &str = "pw-7Qx!correct-horse-battery-staple";
@@ -1222,5 +1383,63 @@ mod tests {
         let items = db::list(&c, "", 100).unwrap();
         assert_eq!(items.len(), 4);
         assert_eq!(items[3].content_type, db::ContentType::Image);
+    }
+
+    /// Needs an X display and `xclip`:
+    /// `xvfb-run cargo test -- --ignored --test-threads=1 formats_roundtrip_on_x11`
+    /// (one clipboard: not in parallel with `restore_roundtrip_on_x11`).
+    #[cfg(not(any(target_os = "macos", windows)))]
+    #[test]
+    #[ignore]
+    fn formats_roundtrip_on_x11() {
+        use crate::commands::{write_text_entry, OsWriter, PasteMode};
+        let xclip = |target: &str| {
+            let out = std::process::Command::new("xclip")
+                .args(["-selection", "clipboard", "-o", "-t", target])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        // Another app copies rich text (arboard offers text + text/html).
+        let mut cb = arboard::Clipboard::new().unwrap();
+        cb.set()
+            .html("<b>Bold</b> move", Some("Bold move"))
+            .unwrap();
+        let mut clip = OsClip::default();
+        let text = clip.read_text().unwrap();
+        assert_eq!(text, "Bold move");
+        let formats = formats_for(&mut clip, &text);
+        assert_eq!(formats.html.as_deref(), Some(&b"<b>Bold</b> move"[..]));
+        let c = db::open_in_memory().unwrap();
+        let observed = Observed::Text {
+            text: &text,
+            hash: db::hash_text(&text),
+            formats: &formats,
+        };
+        ingest(&c, &mut HoleGate::default(), observed, 100, 1).unwrap();
+        let id = db::list(&c, "", 1).unwrap()[0].id;
+        let Some(db::Payload::Text { text, formats }) = db::payload(&c, id).unwrap() else {
+            panic!("text payload");
+        };
+        cb.set_text("something else").unwrap();
+        assert!(!xclip("TARGETS").contains("text/html"));
+
+        // Enter: text and HTML, as other apps see them.
+        write_text_entry(&mut OsWriter, &text, &formats, PasteMode::Paste).unwrap();
+        assert!(
+            xclip("TARGETS").contains("text/html"),
+            "{}",
+            xclip("TARGETS")
+        );
+        assert_eq!(xclip("text/html"), "<b>Bold</b> move");
+        assert_eq!(xclip("UTF8_STRING"), "Bold move");
+        // Shift+Enter: the text only.
+        write_text_entry(&mut OsWriter, &text, &formats, PasteMode::Plain).unwrap();
+        assert!(
+            !xclip("TARGETS").contains("text/html"),
+            "{}",
+            xclip("TARGETS")
+        );
+        assert_eq!(xclip("UTF8_STRING"), "Bold move");
     }
 }
