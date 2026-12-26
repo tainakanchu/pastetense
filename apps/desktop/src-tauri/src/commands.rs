@@ -65,8 +65,7 @@ pub(crate) struct OsWriter;
 
 impl TextWriter for OsWriter {
     fn text(&mut self, text: &str) -> Result<(), String> {
-        arboard::Clipboard::new()
-            .and_then(|mut cb| cb.set_text(text))
+        platform::exclusive(|| arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)))
             .map_err(err)
     }
 
@@ -185,10 +184,10 @@ const MAX_FIELD_PASTE: usize = 10_000;
 #[tauri::command]
 pub async fn clipboard_text() -> CmdResult<Option<String>> {
     tauri::async_runtime::spawn_blocking(|| {
-        let text = arboard::Clipboard::new()
-            .and_then(|mut cb| cb.get_text())
-            .ok()
-            .map(zeroize::Zeroizing::new)?;
+        let text =
+            platform::exclusive(|| arboard::Clipboard::new().and_then(|mut cb| cb.get_text()))
+                .ok()
+                .map(zeroize::Zeroizing::new)?;
         Some(text.chars().take(MAX_FIELD_PASTE).collect::<String>())
     })
     .await

@@ -216,7 +216,7 @@ pub fn encode(d: Decoded) -> image::ImageResult<Encoded> {
     })
 }
 
-/// Full image decoded for pasting (arboard; macOS hands AppKit the PNG itself).
+/// Full image decoded for pasting (macOS hands AppKit the PNG itself).
 #[cfg(not(target_os = "macos"))]
 pub fn decode_for_paste(png: &[u8]) -> Result<RgbaImage, String> {
     match decode_png(png) {
@@ -224,6 +224,49 @@ pub fn decode_for_paste(png: &[u8]) -> Result<RgbaImage, String> {
         Prepared::TooLarge => Err("画像が大きすぎます".into()),
         Prepared::Unreadable => Err("画像を読み込めません".into()),
     }
+}
+
+/// Windows `CF_DIBV5` bytes: a `BITMAPV5HEADER`, then 32-bit BGRA rows, bottom
+/// row first (Word and WordPad cannot paste a top-down bitmap).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn dibv5(img: &RgbaImage) -> Vec<u8> {
+    const HEADER_LEN: usize = 124;
+    const BI_BITFIELDS: u32 = 3;
+    const LCS_SRGB: u32 = 0x7352_4742;
+    const LCS_GM_IMAGES: u32 = 4;
+    let (width, height) = img.dimensions();
+    let pixels = img.as_raw();
+    let mut out = vec![0u8; HEADER_LEN + pixels.len()];
+    let (header, rows) = out.split_at_mut(HEADER_LEN);
+    for (offset, value) in [
+        (0, HEADER_LEN as u32),
+        (4, width),
+        (8, height),
+        // bV5Planes = 1, bV5BitCount = 32 (16 bits each)
+        (12, 1 | 32 << 16),
+        (16, BI_BITFIELDS),
+        (20, pixels.len() as u32),
+        // Red, green, blue and alpha masks.
+        (40, 0x00ff_0000),
+        (44, 0x0000_ff00),
+        (48, 0x0000_00ff),
+        (52, 0xff00_0000),
+        (56, LCS_SRGB),
+        (108, LCS_GM_IMAGES),
+    ] {
+        header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let stride = width as usize * 4;
+    for (dst, src) in rows
+        .chunks_exact_mut(stride)
+        .zip(pixels.chunks_exact(stride).rev())
+    {
+        dst.copy_from_slice(src);
+        for px in dst.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+    }
+    out
 }
 
 /// Seals image files with a key derived from the history key.
@@ -683,6 +726,34 @@ pub mod tests {
         assert_eq!(
             names,
             [format!("{key}.png.enc"), format!("{key}.thumb.png.enc")]
+        );
+    }
+
+    #[test]
+    fn dibv5_is_bottom_up_bgra() {
+        let img = RgbaImage::from_raw(
+            2,
+            2,
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, // top row
+                9, 10, 11, 12, 13, 14, 15, 16, // bottom row
+            ],
+        )
+        .unwrap();
+        let dib = dibv5(&img);
+        let field = |at: usize| u32::from_le_bytes(dib[at..at + 4].try_into().unwrap());
+        assert_eq!(field(0), 124, "header size");
+        assert_eq!((field(4), field(8)), (2, 2), "positive height: bottom-up");
+        assert_eq!(dib[12..16], [1, 0, 32, 0], "one plane, 32 bits");
+        assert_eq!((field(16), field(20)), (3, 16), "bit fields, pixel bytes");
+        assert_eq!(
+            [field(40), field(44), field(48), field(52)],
+            [0x00ff_0000, 0x0000_ff00, 0x0000_00ff, 0xff00_0000]
+        );
+        assert_eq!(&dib[56..60], b"BGRs", "sRGB");
+        assert_eq!(
+            dib[124..],
+            [11, 10, 9, 12, 15, 14, 13, 16, 3, 2, 1, 4, 7, 6, 5, 8]
         );
     }
 

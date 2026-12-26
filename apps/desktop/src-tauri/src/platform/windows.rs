@@ -1,7 +1,7 @@
 //! Windows: clipboard sequence number, exclusion formats, foreground window.
 
 use std::ffi::c_void;
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ::windows::core::w;
 use ::windows::Win32::Foundation::{
@@ -20,10 +20,10 @@ use ::windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
 use ::windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW,
-    GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, TranslateMessage, MSG,
-    PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST, WM_WTSSESSION_CHANGE,
-    WNDCLASSW, WTS_SESSION_LOCK,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, TranslateMessage,
+    HWND_MESSAGE, MSG, PBT_APMSUSPEND, WINDOW_EX_STYLE, WINDOW_STYLE, WM_POWERBROADCAST,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK,
 };
 use zeroize::Zeroizing;
 
@@ -31,6 +31,7 @@ use super::markers::{classify_windows, HistoryFlag, Marker};
 use super::{SessionCallback, Snapshot, Snapshotted};
 use crate::formats::{self, Formats, MAX_FORMAT_BYTES};
 use crate::images::{self, ClipImage};
+use crate::state::lock;
 
 pub fn change_count() -> Option<i64> {
     // SAFETY: no preconditions.
@@ -40,6 +41,8 @@ pub fn change_count() -> Option<i64> {
 /// Honors the formats documented in "Clipboard Formats > Cloud Clipboard and Clipboard History Formats".
 /// With the exclude marker present nothing else is opened or read.
 pub fn clipboard_marker() -> Marker {
+    // A write of our own puts its marker last: let it finish.
+    drop(lock(&TURN));
     unsafe {
         let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
         if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
@@ -105,12 +108,16 @@ pub fn read_image() -> Option<ClipImage> {
             return Some(ClipImage::TooLarge);
         }
     }
+    let _turn = lock(&TURN);
     super::arboard_read_image()
 }
 
-/// arboard writes CF_DIBV5 and "PNG".
+/// The PNG as it is, and CF_DIBV5 for apps that do not read "PNG". Not through
+/// arboard, which encodes the PNG again with the clipboard open: for a photo
+/// that locks every other app out for a few hundred milliseconds.
 pub fn write_image(png: &[u8]) -> Result<(), String> {
-    super::arboard_write_image(png)
+    let dib = images::dibv5(&images::decode_for_paste(png)?);
+    write_formats(&[(png_format(), png), (CF_DIBV5, &dib)])
 }
 
 const CF_UNICODETEXT: u32 = 13;
@@ -169,25 +176,23 @@ pub fn write_rich(text: &str, f: &Formats) -> Result<(), String> {
             entries.push((format, data));
         }
     }
-    if !open_clipboard() {
-        return Err("クリップボードを開けません".into());
-    }
-    let result = (|| {
-        // SAFETY: the clipboard is open.
-        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
-        for (i, (format, bytes)) in entries.iter().enumerate() {
-            // The text is required; a format the system refuses is left out.
-            if let Err(e) = set_clipboard_bytes(*format, bytes) {
-                if i == 0 {
-                    return Err(e);
-                }
+    write_formats(&entries)
+}
+
+/// Replaces what is on the clipboard with `entries` in one transaction. The
+/// first is required; a later one the system refuses is left out.
+fn write_formats<B: AsRef<[u8]>>(entries: &[(u32, B)]) -> Result<(), String> {
+    let _open = open_for_writing().ok_or("クリップボードを開けません")?;
+    // SAFETY: the clipboard is open.
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    for (i, (format, bytes)) in entries.iter().enumerate() {
+        if let Err(e) = set_clipboard_bytes(*format, bytes.as_ref()) {
+            if i == 0 {
+                return Err(e);
             }
         }
-        Ok(())
-    })();
-    // SAFETY: opened above.
-    let _ = unsafe { CloseClipboard() };
-    result
+    }
+    Ok(())
 }
 
 /// Copies `bytes` into a fresh movable block and hands it to the clipboard
@@ -216,6 +221,7 @@ fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
 /// so clipboard managers (and we ourselves) do not record or read it.
 pub fn write_concealed(text: &str) -> Result<(), String> {
     use arboard::SetExtWindows;
+    let _turn = lock(&TURN);
     let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
     cb.set()
         .exclude_from_monitoring()
@@ -227,94 +233,151 @@ pub fn write_concealed(text: &str) -> Result<(), String> {
 /// Clipboard format id (standard or registered; registered ids are stable for the session).
 pub type FlavorId = u32;
 
+/// Our threads take turns at the clipboard, arboard calls included (see
+/// `platform::exclusive`). Windows would not keep them apart: it refuses an
+/// opener only if its *window* is not the one that has the clipboard open, and
+/// we read without a window, as arboard always does. A second thread then takes
+/// the clipboard over from the first and, by closing it, makes the first one's
+/// next call fail with ERROR_CLIPBOARD_NOT_OPEN (1418).
+pub(super) static TURN: Mutex<()> = Mutex::new(());
+
+/// The clipboard while this thread has it open. Closed on drop, before the
+/// window goes and the turn ends.
+struct Opened {
+    _owner: Option<OwnerWindow>,
+    _turn: MutexGuard<'static, ()>,
+}
+
+impl Drop for Opened {
+    fn drop(&mut self) {
+        // SAFETY: opened by this thread (a `MutexGuard` cannot move to another).
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+/// A message-only window to open the clipboard with, destroyed on drop. The
+/// clipboard keeps its content without it.
+struct OwnerWindow(HWND);
+
+impl OwnerWindow {
+    fn new() -> Option<Self> {
+        // SAFETY: a system window class, no callbacks of ours.
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .ok()
+        .map(Self)
+    }
+}
+
+impl Drop for OwnerWindow {
+    fn drop(&mut self) {
+        // SAFETY: created by this thread.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+fn open_clipboard() -> Option<Opened> {
+    open_with(None)
+}
+
+/// With a window of our own, so that other processes that open the clipboard
+/// without one cannot take it over in the middle of a write either.
+fn open_for_writing() -> Option<Opened> {
+    open_with(OwnerWindow::new())
+}
+
 /// Opens the clipboard, retrying briefly while another process holds it.
-fn open_clipboard() -> bool {
+fn open_with(owner: Option<OwnerWindow>) -> Option<Opened> {
+    let turn = lock(&TURN);
     for _ in 0..5 {
-        // SAFETY: no owner window; closed by the caller.
-        if unsafe { OpenClipboard(None) }.is_ok() {
-            return true;
+        // SAFETY: closed by `Opened`.
+        if unsafe { OpenClipboard(owner.as_ref().map(|w| w.0)) }.is_ok() {
+            return Some(Opened {
+                _owner: owner,
+                _turn: turn,
+            });
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    false
+    None
 }
 
 /// Copies the bytes of every memory-backed format (see `restore::windows_restorable`),
 /// exclusion markers included, so they are kept on restore.
 pub fn snapshot(limit: usize) -> Result<Snapshotted, String> {
-    if !open_clipboard() {
-        return Err("クリップボードを開けません".into());
+    let _open = open_clipboard().ok_or("クリップボードを開けません")?;
+    let mut present = Vec::new();
+    let mut format = 0;
+    loop {
+        // SAFETY: the clipboard is open.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 {
+            break;
+        }
+        present.push(format);
     }
-    let result = (|| {
-        let mut present = Vec::new();
-        let mut format = 0;
-        loop {
-            // SAFETY: the clipboard is open.
-            format = unsafe { EnumClipboardFormats(format) };
-            if format == 0 {
-                break;
-            }
-            present.push(format);
+    let mut flavors = Vec::new();
+    let mut total = 0usize;
+    for &format in &present {
+        if !crate::restore::windows_restorable(format, &present) {
+            continue;
         }
-        let mut flavors = Vec::new();
-        let mut total = 0usize;
-        for &format in &present {
-            if !crate::restore::windows_restorable(format, &present) {
-                continue;
-            }
-            // SAFETY: the clipboard is open; the handle stays owned by the clipboard.
-            let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
-                continue;
-            };
-            let hglobal = HGLOBAL(handle.0);
-            // SAFETY: memory-backed formats only (see above).
-            let size = unsafe { GlobalSize(hglobal) };
-            if size == 0 {
-                continue;
-            }
-            total = total.saturating_add(size);
-            if total > limit {
-                return Ok(Snapshotted::TooLarge);
-            }
-            // SAFETY: as above; unlocked right after copying.
-            let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
-            if ptr.is_null() {
-                continue;
-            }
-            // SAFETY: the locked block is `size` bytes.
-            let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec());
-            let _ = unsafe { GlobalUnlock(hglobal) };
-            flavors.push((format, bytes));
+        // SAFETY: the clipboard is open; the handle stays owned by the clipboard.
+        let Ok(handle) = (unsafe { GetClipboardData(format) }) else {
+            continue;
+        };
+        let hglobal = HGLOBAL(handle.0);
+        // SAFETY: memory-backed formats only (see above).
+        let size = unsafe { GlobalSize(hglobal) };
+        if size == 0 {
+            continue;
         }
-        Ok(if flavors.is_empty() {
-            Snapshotted::Empty
-        } else {
-            Snapshotted::Taken(Snapshot {
-                items: vec![flavors],
-            })
+        total = total.saturating_add(size);
+        if total > limit {
+            return Ok(Snapshotted::TooLarge);
+        }
+        // SAFETY: as above; unlocked right after copying.
+        let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+        if ptr.is_null() {
+            continue;
+        }
+        // SAFETY: the locked block is `size` bytes.
+        let bytes = Zeroizing::new(unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec());
+        let _ = unsafe { GlobalUnlock(hglobal) };
+        flavors.push((format, bytes));
+    }
+    Ok(if flavors.is_empty() {
+        Snapshotted::Empty
+    } else {
+        Snapshotted::Taken(Snapshot {
+            items: vec![flavors],
         })
-    })();
-    // SAFETY: opened above.
-    let _ = unsafe { CloseClipboard() };
-    result
+    })
 }
 
 /// Writes every format of a snapshot back (one clipboard transaction).
 pub fn restore(s: &Snapshot) -> Result<(), String> {
-    if !open_clipboard() {
-        return Err("クリップボードを開けません".into());
+    let _open = open_for_writing().ok_or("クリップボードを開けません")?;
+    // SAFETY: the clipboard is open.
+    unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
+    for (format, bytes) in s.items.iter().flatten() {
+        let _ = set_clipboard_bytes(*format, bytes);
     }
-    let result = (|| {
-        // SAFETY: the clipboard is open.
-        unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
-        for (format, bytes) in s.items.iter().flatten() {
-            let _ = set_clipboard_bytes(*format, bytes);
-        }
-        Ok(())
-    })();
-    // SAFETY: opened above.
-    let _ = unsafe { CloseClipboard() };
-    result
+    Ok(())
 }
 
 static SESSION_CALLBACK: OnceLock<SessionCallback> = OnceLock::new();
@@ -400,25 +463,18 @@ fn read_dword_format(format: u32) -> Option<u32> {
 
 /// Opens the clipboard, hands `f` the bytes of `format` while locked, closes it.
 fn with_clipboard_data<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-    // The clipboard may be briefly held by another process.
-    if !open_clipboard() {
+    let _open = open_clipboard()?;
+    let handle = unsafe { GetClipboardData(format) }.ok()?;
+    let hglobal = HGLOBAL(handle.0);
+    let size = unsafe { GlobalSize(hglobal) };
+    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+    if ptr.is_null() {
         return None;
     }
-    let value = (|| {
-        let handle = unsafe { GetClipboardData(format) }.ok()?;
-        let hglobal = HGLOBAL(handle.0);
-        let size = unsafe { GlobalSize(hglobal) };
-        let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
-        if ptr.is_null() {
-            return None;
-        }
-        // SAFETY: the locked block is `size` bytes and stays valid until unlocked.
-        let v = f(unsafe { std::slice::from_raw_parts(ptr, size) });
-        let _ = unsafe { GlobalUnlock(hglobal) };
-        v
-    })();
-    let _ = unsafe { CloseClipboard() };
-    value
+    // SAFETY: the locked block is `size` bytes and stays valid until unlocked.
+    let v = f(unsafe { std::slice::from_raw_parts(ptr, size) });
+    let _ = unsafe { GlobalUnlock(hglobal) };
+    v
 }
 
 /// The app a copy came from: the clipboard owner window's process (the
@@ -481,9 +537,8 @@ fn process_image_path(pid: u32) -> Option<String> {
 /// (reading the resource is a file read; copies come from few apps).
 fn file_description(path: &str) -> Option<String> {
     use std::collections::HashMap;
-    use std::sync::Mutex;
     static CACHE: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
-    let mut cache = crate::state::lock(&CACHE);
+    let mut cache = lock(&CACHE);
     let map = cache.get_or_insert_with(HashMap::new);
     if let Some(hit) = map.get(path) {
         return hit.clone();
@@ -590,4 +645,84 @@ pub fn wait_foreground(hwnd: i64, timeout: std::time::Duration) -> bool {
 
 pub fn accessibility_trusted(_prompt: bool) -> bool {
     true
+}
+
+/// These replace what is on the real clipboard:
+/// `cargo test -- --ignored --test-threads=1 platform::windows` (CI does).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    /// Runs `f` while another thread keeps calling `look`.
+    fn while_watched<T>(look: impl Fn() + Sync, f: impl FnOnce() -> T) -> T {
+        struct Stop<'a>(&'a AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    look();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+            // On a panic too, or the scope would never end.
+            let _stop = Stop(&stop);
+            f()
+        })
+    }
+
+    /// Opens the clipboard without a window.
+    fn arboard_text() -> Option<String> {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.get_text())
+            .ok()
+    }
+
+    /// Our own watcher used to cut image writes short ("clipboard not open",
+    /// 1418). It waits for its turn now; other processes do not.
+    #[test]
+    #[ignore]
+    fn an_image_is_written_whole_while_others_look() {
+        let img = images::tests::sample(800, 600, 1);
+        let png = images::tests::png_of(&img);
+        while_watched(
+            || {
+                arboard_text();
+            },
+            || {
+                for i in 0..10 {
+                    assert_eq!(write_image(&png), Ok(()), "write {i}");
+                }
+            },
+        );
+        // Blocks on the clipboard may be padded at the end.
+        let starts_with = |format: u32, bytes: &[u8]| {
+            with_clipboard_data(format, |b| Some(b.starts_with(bytes))) == Some(true)
+        };
+        assert!(starts_with(png_format(), &png), "the stored file as it is");
+        assert!(starts_with(CF_DIBV5, &images::dibv5(&img)));
+    }
+
+    #[test]
+    #[ignore]
+    fn our_threads_do_not_cut_each_other_short() {
+        let html = Formats::new(Some(b"<b>x</b>".to_vec()), None);
+        write_rich("x", &html).unwrap();
+        while_watched(
+            || {
+                super::super::exclusive(arboard_text);
+            },
+            || {
+                for i in 0..300 {
+                    assert!(read_formats().html.is_some(), "read {i}");
+                }
+            },
+        );
+    }
 }

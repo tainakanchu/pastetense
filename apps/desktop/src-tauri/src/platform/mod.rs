@@ -54,6 +54,15 @@ impl Snapshotted {
     }
 }
 
+/// Runs `f`, which uses arboard, while no other thread of ours has the
+/// clipboard open. Only Windows needs this (see `windows::TURN`). The functions
+/// of this module take their turn themselves: do not call them from `f`.
+pub fn exclusive<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(windows)]
+    let _turn = crate::state::lock(&self::windows::TURN);
+    f()
+}
+
 /// arboard's image support (Windows DIB, Linux). macOS uses AppKit directly.
 #[cfg(not(target_os = "macos"))]
 fn arboard_read_image() -> Option<ClipImage> {
@@ -71,7 +80,7 @@ fn arboard_read_image() -> Option<ClipImage> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn arboard_write_image(png: &[u8]) -> Result<(), String> {
     let rgba = images::decode_for_paste(png)?;
     let (width, height) = rgba.dimensions();
