@@ -19,6 +19,7 @@ use ::windows::Win32::System::Memory::{
 use ::windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
+use ::windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LSHIFT, VK_RSHIFT};
 use ::windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetForegroundWindow,
     GetMessageW, GetWindowThreadProcessId, RegisterClassW, SetForegroundWindow, TranslateMessage,
@@ -671,6 +672,18 @@ pub fn wait_foreground(hwnd: i64, timeout: std::time::Duration) -> bool {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// The Shift keys that are down right now.
+pub fn held_shift_keys() -> impl Iterator<Item = enigo::Key> {
+    [
+        (VK_LSHIFT, enigo::Key::LShift),
+        (VK_RSHIFT, enigo::Key::RShift),
+    ]
+    .into_iter()
+    // SAFETY: no preconditions. The top bit means "down".
+    .filter(|(vk, _)| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0)
+    .map(|(_, key)| key)
 }
 
 pub fn accessibility_trusted(_prompt: bool) -> bool {

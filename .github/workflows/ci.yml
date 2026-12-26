@@ -68,11 +68,11 @@ jobs:
       - name: cargo test
         working-directory: apps/desktop/src-tauri
         run: cargo test --locked
-      # Ignored by default because they replace what is on the clipboard.
-      - name: cargo test (real clipboard)
+      # Ignored by default because they replace what is on the clipboard and send keys.
+      - name: cargo test (real clipboard and keyboard)
         if: runner.os == 'Windows'
         working-directory: apps/desktop/src-tauri
-        run: cargo test --locked -- --ignored --test-threads=1 platform::windows
+        run: cargo test --locked -- --ignored --test-threads=1 platform::windows panel::tests
 
       # Liquid Glass app icon: compile the Icon Composer bundle with actool and
       # keep the output for inspection. Trial step — does not fail CI yet.
