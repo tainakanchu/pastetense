@@ -3,6 +3,8 @@
 //! - `change_count()`: cheap clipboard change counter (`None` = not available, caller falls back to hashing)
 //! - `clipboard_marker()`: whether the source app marked the copy as password/transient/excluded
 //!   (see `markers` for which of those may be held in memory)
+//! - `read_text(marker)` (Windows only, elsewhere arboard is used): the text, unless the copy no
+//!   longer has that marker
 //! - `write_concealed(text)`: put text on the clipboard with the same "do not record" markers
 //! - `read_formats()`: HTML / RTF next to the text (see `crate::formats`; each within its size limit)
 //! - `write_rich(text, formats)`: text plus its HTML / RTF in one clipboard write
@@ -18,7 +20,7 @@
 //!   so the permission banner never shows there)
 
 pub mod markers;
-pub use markers::Marker;
+pub use markers::{Marker, MarkerChanged};
 
 /// Called from OS notification threads.
 pub type SessionCallback = std::sync::Arc<dyn Fn() + Send + Sync>;
