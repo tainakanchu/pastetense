@@ -27,7 +27,7 @@ use ::windows::Win32::UI::WindowsAndMessaging::{
 };
 use zeroize::Zeroizing;
 
-use super::markers::{classify_windows, HistoryFlag, Marker};
+use super::markers::{classify_windows, HistoryFlag, Marker, MarkerChanged};
 use super::{SessionCallback, Snapshot, Snapshotted};
 use crate::formats::{self, Formats, MAX_FORMAT_BYTES};
 use crate::images::{self, ClipImage};
@@ -38,24 +38,58 @@ pub fn change_count() -> Option<i64> {
     Some(i64::from(unsafe { GetClipboardSequenceNumber() }))
 }
 
+fn exclude_format() -> u32 {
+    // SAFETY: no preconditions; 0 on failure.
+    unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) }
+}
+
 /// Honors the formats documented in "Clipboard Formats > Cloud Clipboard and Clipboard History Formats".
-/// With the exclude marker present nothing else is opened or read.
+/// With the exclude marker present nothing else is opened or read. An app that
+/// is still writing may not have set its marker yet: [`read_text`] looks again.
 pub fn clipboard_marker() -> Marker {
-    // A write of our own puts its marker last: let it finish.
-    drop(lock(&TURN));
-    unsafe {
-        let exclude = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-        if exclude != 0 && IsClipboardFormatAvailable(exclude).is_ok() {
-            return classify_windows(true, HistoryFlag::Absent);
-        }
-        let history = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
-        let flag = if history != 0 && IsClipboardFormatAvailable(history).is_ok() {
-            read_dword_format(history).map_or(HistoryFlag::Unreadable, HistoryFlag::Value)
-        } else {
-            HistoryFlag::Absent
-        };
-        classify_windows(false, flag)
+    marker_by(|format| with_clipboard_data(format, dword))
+}
+
+/// `read` gets the DWORD of a format.
+fn marker_by(read: impl FnOnce(u32) -> Option<u32>) -> Marker {
+    if available(exclude_format()) {
+        return classify_windows(true, HistoryFlag::Absent);
     }
+    // SAFETY: as in `exclude_format`.
+    let history = unsafe { RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory")) };
+    let flag = if available(history) {
+        read(history).map_or(HistoryFlag::Unreadable, HistoryFlag::Value)
+    } else {
+        HistoryFlag::Absent
+    };
+    classify_windows(false, flag)
+}
+
+fn dword(b: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
+}
+
+/// The text (if any) of a copy whose marker is `marker`. Both are looked at
+/// while we have the clipboard open, so the app that wrote them is done: a
+/// marker set after the text is not missed, and a marked text not read.
+pub fn read_text(marker: Marker) -> Result<Option<String>, MarkerChanged> {
+    let Some(open) = open_clipboard() else {
+        return Ok(None);
+    };
+    if marker_by(|format| open.read(format, dword)) != marker {
+        return Err(MarkerChanged);
+    }
+    Ok(open.read(CF_UNICODETEXT, |b| {
+        let units = b
+            .chunks_exact(2)
+            .map(|u| u16::from_le_bytes([u[0], u[1]]))
+            .take_while(|&u| u != 0);
+        // Room for the longest UTF-8 form: growing would leave copies of a
+        // secret to hold behind in memory.
+        let mut text = String::with_capacity(b.len() / 2 * 3);
+        text.extend(char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        Some(text)
+    }))
 }
 
 /// Standard formats an image can come in (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`).
@@ -182,7 +216,7 @@ pub fn write_rich(text: &str, f: &Formats) -> Result<(), String> {
 /// Replaces what is on the clipboard with `entries` in one transaction. The
 /// first is required; a later one the system refuses is left out.
 fn write_formats<B: AsRef<[u8]>>(entries: &[(u32, B)]) -> Result<(), String> {
-    let _open = open_for_writing().ok_or("クリップボードを開けません")?;
+    let _open = open_clipboard().ok_or("クリップボードを開けません")?;
     // SAFETY: the clipboard is open.
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     for (i, (format, bytes)) in entries.iter().enumerate() {
@@ -234,10 +268,10 @@ pub fn write_concealed(text: &str) -> Result<(), String> {
 pub type FlavorId = u32;
 
 /// Our threads take turns at the clipboard, arboard calls included (see
-/// `platform::exclusive`). Windows would not keep them apart: it refuses an
-/// opener only if its *window* is not the one that has the clipboard open, and
-/// we read without a window, as arboard always does. A second thread then takes
-/// the clipboard over from the first and, by closing it, makes the first one's
+/// `platform::exclusive`), because Windows would not keep those apart: it only
+/// refuses an opener whose *window* is not the one that has the clipboard
+/// open, and arboard opens it without a window. A second thread then takes the
+/// clipboard over from the first and, by closing it, makes the first one's
 /// next call fail with ERROR_CLIPBOARD_NOT_OPEN (1418).
 pub(super) static TURN: Mutex<()> = Mutex::new(());
 
@@ -246,6 +280,24 @@ pub(super) static TURN: Mutex<()> = Mutex::new(());
 struct Opened {
     _owner: Option<OwnerWindow>,
     _turn: MutexGuard<'static, ()>,
+}
+
+impl Opened {
+    /// Hands `f` the bytes of `format` while they are locked.
+    fn read<T>(&self, format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
+        // SAFETY: the clipboard is open; the handle stays owned by it.
+        let handle = unsafe { GetClipboardData(format) }.ok()?;
+        let hglobal = HGLOBAL(handle.0);
+        let size = unsafe { GlobalSize(hglobal) };
+        let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: the locked block is `size` bytes and stays valid until unlocked.
+        let v = f(unsafe { std::slice::from_raw_parts(ptr, size) });
+        let _ = unsafe { GlobalUnlock(hglobal) };
+        v
+    }
 }
 
 impl Drop for Opened {
@@ -290,19 +342,15 @@ impl Drop for OwnerWindow {
     }
 }
 
-fn open_clipboard() -> Option<Opened> {
-    open_with(None)
-}
-
-/// With a window of our own, so that other processes that open the clipboard
-/// without one cannot take it over in the middle of a write either.
-fn open_for_writing() -> Option<Opened> {
-    open_with(OwnerWindow::new())
-}
-
 /// Opens the clipboard, retrying briefly while another process holds it.
-fn open_with(owner: Option<OwnerWindow>) -> Option<Opened> {
+///
+/// Always with a window of our own, for the sake of other processes that open
+/// it without one (any that uses arboard, password managers included): they
+/// could cut our writes short, and we theirs just by reading, between the text
+/// and its "do not record" marker for example.
+fn open_clipboard() -> Option<Opened> {
     let turn = lock(&TURN);
+    let owner = OwnerWindow::new();
     for _ in 0..5 {
         // SAFETY: closed by `Opened`.
         if unsafe { OpenClipboard(owner.as_ref().map(|w| w.0)) }.is_ok() {
@@ -371,7 +419,7 @@ pub fn snapshot(limit: usize) -> Result<Snapshotted, String> {
 
 /// Writes every format of a snapshot back (one clipboard transaction).
 pub fn restore(s: &Snapshot) -> Result<(), String> {
-    let _open = open_for_writing().ok_or("クリップボードを開けません")?;
+    let _open = open_clipboard().ok_or("クリップボードを開けません")?;
     // SAFETY: the clipboard is open.
     unsafe { EmptyClipboard() }.map_err(|e| e.to_string())?;
     for (format, bytes) in s.items.iter().flatten() {
@@ -454,27 +502,9 @@ extern "system" fn session_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-/// Reads a DWORD stored in a clipboard format. Opens and closes the clipboard.
-fn read_dword_format(format: u32) -> Option<u32> {
-    with_clipboard_data(format, |b| {
-        Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?))
-    })
-}
-
 /// Opens the clipboard, hands `f` the bytes of `format` while locked, closes it.
 fn with_clipboard_data<T>(format: u32, f: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
-    let _open = open_clipboard()?;
-    let handle = unsafe { GetClipboardData(format) }.ok()?;
-    let hglobal = HGLOBAL(handle.0);
-    let size = unsafe { GlobalSize(hglobal) };
-    let ptr = unsafe { GlobalLock(hglobal) } as *const u8;
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the locked block is `size` bytes and stays valid until unlocked.
-    let v = f(unsafe { std::slice::from_raw_parts(ptr, size) });
-    let _ = unsafe { GlobalUnlock(hglobal) };
-    v
+    open_clipboard()?.read(format, f)
 }
 
 /// The app a copy came from: the clipboard owner window's process (the
@@ -653,7 +683,27 @@ pub fn accessibility_trusted(_prompt: bool) -> bool {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
     use std::time::Duration;
+
+    /// Opens the clipboard as any app may, with a window or without. Close it
+    /// on the same thread.
+    fn open_like_an_app(window: Option<&OwnerWindow>) {
+        for _ in 0..100 {
+            // SAFETY: closed by the caller.
+            if unsafe { OpenClipboard(window.map(|w| w.0)) }.is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the clipboard stays busy");
+    }
+
+    /// False if someone else took the clipboard over since it was opened.
+    fn close_like_an_app() -> bool {
+        // SAFETY: fails if this thread does not have it open.
+        unsafe { CloseClipboard() }.is_ok()
+    }
 
     /// Runs `f` while another thread keeps calling `look`.
     fn while_watched<T>(look: impl Fn() + Sync, f: impl FnOnce() -> T) -> T {
@@ -709,20 +759,98 @@ mod tests {
         assert!(starts_with(CF_DIBV5, &images::dibv5(&img)));
     }
 
+    /// arboard has the clipboard open, without a window, for as long as it
+    /// takes to decode an image.
     #[test]
     #[ignore]
-    fn our_threads_do_not_cut_each_other_short() {
-        let html = Formats::new(Some(b"<b>x</b>".to_vec()), None);
-        write_rich("x", &html).unwrap();
+    fn our_threads_wait_for_each_other() {
+        use crate::commands::{OsWriter, TextWriter};
+        let writes: [fn() -> Result<(), String>; 2] = [
+            || OsWriter.text("x"),
+            || write_rich("x", &Formats::default()),
+        ];
+        for write in writes {
+            let (opened, is_open) = mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                super::super::exclusive(|| {
+                    open_like_an_app(None);
+                    opened.send(()).unwrap();
+                    // Longer than anyone keeps trying to open it.
+                    std::thread::sleep(Duration::from_millis(150));
+                    close_like_an_app()
+                })
+            });
+            is_open.recv().unwrap();
+            assert_eq!(write(), Ok(()));
+            assert!(reader.join().unwrap(), "cut short");
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn text_is_read_as_it_was_written() {
+        for text in ["", "a", "日本語 🎉\r\n2 行目", "\u{0}cut"] {
+            write_rich(text, &Formats::default()).unwrap();
+            let expected = text.split('\0').next().map(String::from);
+            assert_eq!(read_text(Marker::None), Ok(expected), "{text:?}");
+        }
+        write_formats(&[(CF_DIBV5, images::dibv5(&images::tests::sample(2, 2, 1)))]).unwrap();
+        assert_eq!(read_text(Marker::None), Ok(None), "an image has no text");
+    }
+
+    /// Password managers write the text first and the marker after it, some
+    /// without a window (arboard). We look in between.
+    #[test]
+    #[ignore]
+    fn a_marker_set_after_the_text_is_not_missed() {
+        for with_window in [true, false] {
+            let (wrote_text, text_is_there) = mpsc::channel();
+            let (looked, was_looked_at) = mpsc::channel();
+            let app = std::thread::spawn(move || {
+                let window = with_window.then(OwnerWindow::new).flatten();
+                open_like_an_app(window.as_ref());
+                // SAFETY: the clipboard is open.
+                unsafe { EmptyClipboard() }.unwrap();
+                set_clipboard_bytes(CF_UNICODETEXT, b"p\0w\0\0\0").unwrap();
+                wrote_text.send(()).unwrap();
+                was_looked_at.recv().unwrap();
+                // Time for `read_text` to try while we still have it open.
+                std::thread::sleep(Duration::from_millis(5));
+                let marked = set_clipboard_bytes(exclude_format(), &[0; 4]);
+                close_like_an_app() && marked.is_ok()
+            });
+            text_is_there.recv().unwrap();
+            assert_eq!(clipboard_marker(), Marker::None, "not there yet");
+            looked.send(()).unwrap();
+            let read = loop {
+                match read_text(Marker::None) {
+                    // Still busy.
+                    Ok(None) => continue,
+                    read => break read,
+                }
+            };
+            assert_eq!(read, Err(MarkerChanged), "window: {with_window}");
+            assert!(app.join().unwrap(), "we cut the other app short");
+            assert_eq!(clipboard_marker(), Marker::Skip);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn our_own_concealed_text_is_never_read_as_a_normal_copy() {
+        let reads = Mutex::new(Vec::new());
         while_watched(
             || {
-                super::super::exclusive(arboard_text);
+                if let Ok(Some(text)) = read_text(Marker::None) {
+                    lock(&reads).push(text);
+                }
             },
             || {
-                for i in 0..300 {
-                    assert!(read_formats().html.is_some(), "read {i}");
+                for i in 0..100 {
+                    assert_eq!(write_concealed("s3cret"), Ok(()), "write {i}");
                 }
             },
         );
+        assert!(!lock(&reads).iter().any(|t| t == "s3cret"));
     }
 }

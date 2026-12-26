@@ -16,6 +16,11 @@ pub enum Marker {
     Holdable,
 }
 
+/// The copy no longer has the marker it was judged by, so its text was not
+/// read (or not kept): judge it again.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MarkerChanged;
+
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const MAC_CONCEALED: &str = "org.nspasteboard.ConcealedType";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

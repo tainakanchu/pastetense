@@ -15,11 +15,14 @@ use crate::db::{self, Hole, HoleReason, NewImage, Saved};
 use crate::formats::Formats;
 use crate::hold::{Held, SecretHold};
 use crate::images::{self, ImageStore};
-use crate::platform::{self, Marker};
+use crate::platform::{self, Marker, MarkerChanged};
 use crate::state::{lock, AppState};
 use crate::sync;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
+/// From noticing a change to looking at it. An app writes its copy in steps, a
+/// "do not record" marker often last, and only Windows tells when it is done.
+const SETTLE: Duration = Duration::from_millis(50);
 pub const HISTORY_CHANGED: &str = "history-changed";
 pub const HOLE_ADDED: &str = "hole-added";
 
@@ -48,7 +51,8 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
     // current clipboard so startup does not capture it (same as with a counter).
     let mut last_hash: Option<i64> = None;
     if last_count.is_none() {
-        last_hash = clip.read_text().map(|t| db::hash_text(&t));
+        let text = clip.read_text(Marker::None).ok().flatten();
+        last_hash = text.map(|t| db::hash_text(&t));
     }
 
     loop {
@@ -60,12 +64,14 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
             let _ = app.emit(HISTORY_CHANGED, ());
         }
 
-        let count = platform::change_count();
+        let mut count = platform::change_count();
         let has_counter = count.is_some();
         if has_counter {
             if count == last_count {
                 continue;
             }
+            thread::sleep(SETTLE);
+            count = platform::change_count();
             last_count = count;
             // Our own restore of the previous clipboard (any content, markers included).
             if count.is_some_and(|c| state.restore_guard.is_own(c, Instant::now())) {
@@ -124,9 +130,8 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
                     now_ms(),
                 )
             }
-            Look::Plain => {
-                // Non-text content (images, files) simply yields `None` here.
-                let text = clip.read_text();
+            // Non-text content (images, files) simply has no text here.
+            Look::Plain(text) => {
                 // Text wins when both are present (Office cells, Finder files: the
                 // text is what people paste). Image-only, or only blank text: image.
                 let has_text = text.as_deref().is_some_and(|t| !t.trim().is_empty());
@@ -185,15 +190,18 @@ pub(crate) trait ClipSource {
     fn source_app(&mut self) -> Option<App>;
     /// "Do not record" markers (type list only; no content).
     fn marker(&mut self) -> Marker;
-    /// The text content.
-    fn read_text(&mut self) -> Option<String>;
+    /// The text of a copy whose marker is `marker`. An app may set its marker
+    /// after the text, so this checks that it still is.
+    fn read_text(&mut self, marker: Marker) -> Result<Option<String>, MarkerChanged>;
     /// HTML / RTF next to the text (each within `formats::MAX_FORMAT_BYTES`).
     fn read_formats(&mut self) -> Formats;
 }
 
-/// The real clipboard. arboard is opened lazily and kept.
+/// The real clipboard.
 #[derive(Default)]
 struct OsClip {
+    /// Opened lazily and kept.
+    #[cfg(not(windows))]
     clipboard: Option<arboard::Clipboard>,
 }
 
@@ -206,13 +214,23 @@ impl ClipSource for OsClip {
         platform::clipboard_marker()
     }
 
-    fn read_text(&mut self) -> Option<String> {
-        platform::exclusive(|| {
-            if self.clipboard.is_none() {
-                self.clipboard = arboard::Clipboard::new().ok();
-            }
-            self.clipboard.as_mut()?.get_text().ok()
-        })
+    #[cfg(windows)]
+    fn read_text(&mut self, marker: Marker) -> Result<Option<String>, MarkerChanged> {
+        platform::read_text(marker)
+    }
+
+    #[cfg(not(windows))]
+    fn read_text(&mut self, marker: Marker) -> Result<Option<String>, MarkerChanged> {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let text = self.clipboard.as_mut().and_then(|cb| cb.get_text().ok());
+        let mut text = text.map(Zeroizing::new);
+        // Nothing keeps the app from writing meanwhile: check afterwards.
+        if platform::clipboard_marker() != marker {
+            return Err(MarkerChanged);
+        }
+        Ok(text.as_mut().map(|t| std::mem::take(&mut **t)))
     }
 
     fn read_formats(&mut self) -> Formats {
@@ -251,36 +269,50 @@ pub(crate) enum Look {
     Hold(Option<Zeroizing<String>>),
     /// Marked "do not record": never read.
     Concealed,
-    /// A normal copy: the caller reads it.
-    Plain,
+    /// A normal copy and its text, if any.
+    Plain(Option<String>),
 }
 
-/// Classifies a clipboard change. The source app is noted for the "add an
-/// excluded app" picker (memory only). An excluded app wins over everything
-/// else, secret hold included: its copy is never read.
+/// Classifies a clipboard change and reads its text if it may be read. The
+/// source app is noted for the "add an excluded app" picker (memory only). An
+/// excluded app wins over everything else, secret hold included: its copy is
+/// never read.
 pub(crate) fn look(
     src: &mut impl ClipSource,
     apps: &AppFilter,
     hold: bool,
     own: OwnWrites,
 ) -> Look {
-    if let Some(app) = src.source_app() {
-        apps.note(&app);
-        if apps.is_excluded(&app) {
-            // macOS reports the frontmost app, which is the paste target when
-            // we write ourselves: do not turn our own paste into a hole.
-            return if own.any { Look::Own } else { Look::Excluded };
+    // Again if the marker changed before the text was read: the app was still
+    // writing. No marker, then holdable, then not holdable is as far as it goes.
+    for _ in 0..3 {
+        if let Some(app) = src.source_app() {
+            apps.note(&app);
+            if apps.is_excluded(&app) {
+                // macOS reports the frontmost app, which is the paste target when
+                // we write ourselves: do not turn our own paste into a hole.
+                return if own.any { Look::Own } else { Look::Excluded };
+            }
+        }
+        let marker = src.marker();
+        if marker != Marker::None && own.concealed {
+            return Look::OwnConcealed;
+        }
+        match marker {
+            Marker::None => {
+                if let Ok(text) = src.read_text(marker) {
+                    return Look::Plain(text);
+                }
+            }
+            Marker::Holdable if hold => {
+                if let Ok(text) = src.read_text(marker) {
+                    return Look::Hold(text.map(Zeroizing::new));
+                }
+            }
+            _ => return Look::Concealed,
         }
     }
-    let marker = src.marker();
-    if marker != Marker::None && own.concealed {
-        return Look::OwnConcealed;
-    }
-    match marker {
-        Marker::Holdable if hold => Look::Hold(src.read_text().map(Zeroizing::new)),
-        Marker::None => Look::Plain,
-        _ => Look::Concealed,
-    }
+    Look::Concealed
 }
 
 /// Tells the panel (and sync) what happened.
@@ -766,6 +798,8 @@ mod tests {
     struct FakeClip {
         app: Option<App>,
         marker: Marker,
+        /// Markers the app sets while its text is about to be read, in this order.
+        late_markers: Vec<Marker>,
         text: Option<String>,
         markers_read: usize,
         texts_read: usize,
@@ -781,6 +815,7 @@ mod tests {
                     name: format!("{id} (name)"),
                 }),
                 marker,
+                late_markers: Vec::new(),
                 text: Some(text.into()),
                 markers_read: 0,
                 texts_read: 0,
@@ -798,9 +833,15 @@ mod tests {
             self.markers_read += 1;
             self.marker
         }
-        fn read_text(&mut self) -> Option<String> {
+        fn read_text(&mut self, marker: Marker) -> Result<Option<String>, MarkerChanged> {
+            if !self.late_markers.is_empty() {
+                self.marker = self.late_markers.remove(0);
+            }
+            if self.marker != marker {
+                return Err(MarkerChanged);
+            }
             self.texts_read += 1;
-            self.text.clone()
+            Ok(self.text.clone())
         }
         fn read_formats(&mut self) -> Formats {
             self.formats_read += 1;
@@ -870,11 +911,10 @@ mod tests {
     fn other_apps_go_through_the_usual_checks() {
         let apps = filter(&["com.example.vault"]);
         let mut plain = FakeClip::new(Some("com.apple.TextEdit"), Marker::None, "hi");
-        assert!(matches!(
-            look(&mut plain, &apps, true, NOT_OWN),
-            Look::Plain
-        ));
-        assert_eq!(plain.texts_read, 0, "the caller reads plain copies");
+        match look(&mut plain, &apps, true, NOT_OWN) {
+            Look::Plain(Some(t)) => assert_eq!(t, "hi"),
+            other => panic!("{other:?}"),
+        }
 
         let mut pw = FakeClip::new(Some("com.example.other"), Marker::Holdable, SECRET);
         match look(&mut pw, &apps, true, NOT_OWN) {
@@ -906,7 +946,7 @@ mod tests {
         let mut unknown = FakeClip::new(None, Marker::None, "x");
         assert!(matches!(
             look(&mut unknown, &apps, false, NOT_OWN),
-            Look::Plain
+            Look::Plain(_)
         ));
         assert_eq!(apps.recent().len(), 3, "TextEdit, other, vault");
         // Concealed / excluded copies never get as far as their formatting.
@@ -916,6 +956,46 @@ mod tests {
         );
     }
 
+    /// The watcher looked while a password manager was still writing: the text
+    /// was there, its marker not yet.
+    #[test]
+    fn a_marker_set_after_the_text_is_not_missed() {
+        use Marker::{Holdable, Skip};
+        let seen = |late: &[Marker], hold: bool, own: OwnWrites| {
+            let mut clip = FakeClip::new(None, Marker::None, SECRET);
+            clip.late_markers = late.to_vec();
+            let seen = look(&mut clip, &filter(&[]), hold, own);
+            (seen, clip.texts_read)
+        };
+        for (late, hold) in [
+            (&[Skip][..], false),
+            (&[Skip][..], true),
+            (&[Holdable][..], false),
+            // Holdable for a moment only: the second marker forbids reading.
+            (&[Holdable, Skip][..], true),
+        ] {
+            assert!(
+                matches!(seen(late, hold, NOT_OWN), (Look::Concealed, 0)),
+                "{late:?}, hold: {hold}"
+            );
+        }
+        match seen(&[Holdable], true, NOT_OWN) {
+            (Look::Hold(Some(s)), 1) => assert_eq!(s.as_str(), SECRET),
+            other => panic!("{other:?}"),
+        }
+        let own = OwnWrites {
+            any: true,
+            concealed: true,
+        };
+        assert!(matches!(seen(&[Skip], false, own), (Look::OwnConcealed, 0)));
+        // A clipboard that never comes to rest is not recorded either.
+        let restless = [Holdable, Marker::None, Holdable, Marker::None];
+        assert!(matches!(
+            seen(&restless, true, NOT_OWN),
+            (Look::Concealed, 0)
+        ));
+    }
+
     // ------------------------------------------------------------ formats
 
     fn rich(html: &str) -> Formats {
@@ -923,7 +1003,7 @@ mod tests {
     }
 
     fn capture(c: &Connection, g: &mut HoleGate, clip: &mut FakeClip, now: i64) -> Outcome {
-        let t = clip.read_text().unwrap();
+        let t = clip.read_text(Marker::None).unwrap().unwrap();
         let formats = formats_for(clip, &t);
         let observed = Observed::Text {
             text: &t,
@@ -942,7 +1022,7 @@ mod tests {
         clip.formats = rich("<b>Hello</b> world");
         assert!(matches!(
             look(&mut clip, &filter(&[]), false, NOT_OWN),
-            Look::Plain
+            Look::Plain(_)
         ));
         assert!(matches!(
             capture(&c, &mut g, &mut clip, 1),
@@ -1408,7 +1488,7 @@ mod tests {
             .html("<b>Bold</b> move", Some("Bold move"))
             .unwrap();
         let mut clip = OsClip::default();
-        let text = clip.read_text().unwrap();
+        let text = clip.read_text(Marker::None).unwrap().unwrap();
         assert_eq!(text, "Bold move");
         let formats = formats_for(&mut clip, &text);
         assert_eq!(formats.html.as_deref(), Some(&b"<b>Bold</b> move"[..]));
