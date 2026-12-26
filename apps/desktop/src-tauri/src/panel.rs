@@ -211,6 +211,17 @@ fn send_paste_shortcut() -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", windows)))]
     let (modifier, v) = (Key::Control, Key::Unicode('v'));
 
+    // After Shift+Enter or Shift+click the user is mostly still holding Shift,
+    // which Windows adds to the keys we send. Ctrl+Shift+V is not a paste
+    // everywhere, and by default it is the shortcut that opens the panel.
+    // (macOS events say which modifiers they have.)
+    #[cfg(windows)]
+    for shift in platform::held_shift_keys() {
+        enigo
+            .key(shift, Direction::Release)
+            .map_err(|e| e.to_string())?;
+    }
+
     enigo
         .key(modifier, Direction::Press)
         .map_err(|e| e.to_string())?;
@@ -309,6 +320,81 @@ mod macos {
                 true
             }
             Err(_) => false,
+        }
+    }
+}
+
+/// Sends real keys: `cargo test -- --ignored --test-threads=1 panel::tests` (CI does).
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use ::windows::core::w;
+    use ::windows::Win32::UI::Input::KeyboardAndMouse::{
+        RegisterHotKey, MOD_CONTROL, MOD_SHIFT, VK_V,
+    };
+    use ::windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, PeekMessageW, HWND_MESSAGE, MSG, PM_REMOVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+        WM_HOTKEY,
+    };
+    use enigo::{Direction, Enigo, Key, Keyboard, Settings};
+
+    const CTRL_V: i32 = 1;
+    const CTRL_SHIFT_V: i32 = 2;
+
+    /// The next of our two shortcuts that the system sees.
+    fn next_shortcut() -> Option<i32> {
+        let mut msg = MSG::default();
+        for _ in 0..400 {
+            // SAFETY: only takes messages of this thread.
+            if unsafe { PeekMessageW(&mut msg, None, WM_HOTKEY, WM_HOTKEY, PM_REMOVE) }.as_bool() {
+                return Some(msg.wParam.0 as i32);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    /// After Shift+Enter the user is still holding Shift when the paste
+    /// shortcut is sent. Both shortcuts are registered as global ones here, so
+    /// that nothing is typed into the app in front.
+    #[test]
+    #[ignore]
+    fn a_held_shift_does_not_get_into_the_paste_shortcut() {
+        // SAFETY: a system window class; gone with this thread.
+        let window = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!(""),
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        for (id, modifiers) in [
+            (CTRL_V, MOD_CONTROL),
+            (CTRL_SHIFT_V, MOD_CONTROL | MOD_SHIFT),
+        ] {
+            // SAFETY: gone with the window.
+            unsafe { RegisterHotKey(Some(window), id, modifiers, u32::from(VK_V.0)) }.unwrap();
+        }
+        let mut user = Enigo::new(&Settings::default()).unwrap();
+        for held in [None, Some(Key::LShift), Some(Key::RShift)] {
+            if let Some(shift) = held {
+                user.key(shift, Direction::Press).unwrap();
+            }
+            send_paste_shortcut().unwrap();
+            if let Some(shift) = held {
+                user.key(shift, Direction::Release).unwrap();
+            }
+            assert_eq!(next_shortcut(), Some(CTRL_V), "held: {held:?}");
         }
     }
 }
