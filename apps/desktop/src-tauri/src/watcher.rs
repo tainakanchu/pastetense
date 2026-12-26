@@ -207,10 +207,12 @@ impl ClipSource for OsClip {
     }
 
     fn read_text(&mut self) -> Option<String> {
-        if self.clipboard.is_none() {
-            self.clipboard = arboard::Clipboard::new().ok();
-        }
-        self.clipboard.as_mut()?.get_text().ok()
+        platform::exclusive(|| {
+            if self.clipboard.is_none() {
+                self.clipboard = arboard::Clipboard::new().ok();
+            }
+            self.clipboard.as_mut()?.get_text().ok()
+        })
     }
 
     fn read_formats(&mut self) -> Formats {
