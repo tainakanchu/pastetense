@@ -90,6 +90,9 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
     state
         .restore_clipboard
         .store(next.restore_clipboard, Ordering::Relaxed);
+    state
+        .check_updates
+        .store(next.check_updates, Ordering::Relaxed);
     state.apps.set_excluded(next.excluded_apps.clone());
 
     {

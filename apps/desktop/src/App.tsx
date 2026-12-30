@@ -1,5 +1,15 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { api, events, type Entry, type Hole, type Item, type PairRequest, type PanelView, type PasteMode } from "./lib/api";
+import {
+  api,
+  events,
+  type Entry,
+  type Hole,
+  type Item,
+  type PairRequest,
+  type PanelView,
+  type PasteMode,
+  type UpdateInfo,
+} from "./lib/api";
 import {
   clampSelection,
   entryKey,
@@ -94,6 +104,11 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
       .syncStatus()
       .then((s) => setPairRequests(s.pairRequests ?? []))
       .catch(() => undefined);
+  }, []);
+  /** A newer version the backend knows of (dot on the gear). */
+  const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const loadUpdate = useCallback(() => {
+    void api.availableUpdate().then(setUpdate).catch(() => undefined);
   }, []);
   const [axTrusted, setAxTrusted] = useState(true);
   const [panelOpen, setPanelOpen] = useState(true);
@@ -216,6 +231,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         loadAxHint();
         loadNotice();
         loadPairRequests();
+        loadUpdate();
         void api.syncPairRefresh().catch(() => undefined);
         fadeIn(panelRef.current);
         requestAnimationFrame(() => inputRef.current?.focus());
@@ -225,13 +241,15 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
         setMenu(null);
       }),
       events.onSyncPairChanged(loadPairRequests),
+      events.onUpdateChanged(loadUpdate),
     ];
     void api.accessibilityTrusted(false).then(setAxTrusted).catch(() => undefined);
     loadAxHint();
     loadNotice();
     loadPairRequests();
+    loadUpdate();
     return () => unsubs.forEach((p) => void p.then((un) => un()));
-  }, [refresh, flood, loadAxHint, loadNotice, loadPairRequests]);
+  }, [refresh, flood, loadAxHint, loadNotice, loadPairRequests, loadUpdate]);
 
   // While the permission banner is up (and the panel open), notice the grant
   // made in System Settings without the panel having to be reopened.
@@ -578,6 +596,7 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
   const active = visible[selected];
   const activeId = isSelectable(active) && active ? `opt-${entryKey(active)}` : undefined;
   const searching = query.trim() !== "";
+  const settingsLabel = update ? `設定（v${update.version} に更新できます）` : "設定";
 
   return (
     <div className={flooding ? "panel flooding" : "panel"} ref={panelRef}>
@@ -601,8 +620,14 @@ export function App({ initialView = "list", initialQuery = "" }: AppProps) {
           autoComplete="off"
           onChange={(e) => setQuery(e.target.value)}
         />
-        <button className="icon-button" aria-label="設定" title={`設定 (${MOD},)`} onClick={() => setView("settings")}>
+        <button
+          className="icon-button"
+          aria-label={settingsLabel}
+          title={`${settingsLabel} (${MOD},)`}
+          onClick={() => setView("settings")}
+        >
           <GearIcon />
+          {update && <span className="update-dot" aria-hidden />}
         </button>
       </div>
 

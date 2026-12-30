@@ -15,6 +15,7 @@ import type {
   Settings,
   SourceApp,
   SyncStatus,
+  UpdateInfo,
 } from "../lib/api";
 import { sampleImage, type SampleName } from "./sampleImages";
 
@@ -202,6 +203,7 @@ let settings: Settings = {
   axHintDismissed: false,
   restoreClipboard: scenario === "settings-restore",
   syncImages: scenario === "settings-images",
+  checkUpdates: true,
   excludedApps:
     scenario === "settings-excluded"
       ? [
@@ -303,6 +305,11 @@ function syncStatus(): SyncStatus {
   };
 }
 let axTrusted = scenario !== "noax";
+
+/** `?scenario=update` / `settings-update`: a newer version is already known. */
+let update: UpdateInfo | null =
+  scenario === "update" || scenario === "settings-update" ? { version: "0.1.9", notes: null } : null;
+const updateListeners = new Set<Listener<void>>();
 
 const listeners = {
   history: new Set<Listener<void>>(),
@@ -411,14 +418,17 @@ export const mockBackend: Backend = {
     if (!axTrusted) setTimeout(() => (axTrusted = true), 3000);
     return delay(axTrusted);
   },
-  appVersion: () => Promise.resolve("0.1.2"),
-  checkUpdate: () => delay(null, 400),
+  appVersion: () => Promise.resolve("0.1.8"),
+  checkUpdate: () => delay(update, 400),
+  availableUpdate: () => delay(update),
   installUpdate: () => delay(undefined),
   onHistoryChanged: (cb) => on(listeners.history, cb as Listener<void>),
   onPanelShown: (cb) => on(listeners.shown, cb),
   onPanelHidden: (cb) => on(listeners.hidden, cb as Listener<void>),
   onHoleAdded: (cb) => on(listeners.hole, cb),
   onSyncPairChanged: (cb) => on(pairListeners, cb as Listener<void>),
+  // A fresh function each time: StrictMode subscribes the same callback twice.
+  onUpdateChanged: (cb) => on<void>(updateListeners, () => cb()),
   suspendHotkey: () => delay(undefined),
   recentSourceApps: () => delay(RECENT_APPS.map((a) => ({ ...a }))),
   syncStatus: () => delay(syncStatus()),
@@ -573,6 +583,11 @@ export const mockControls = {
     const now = Date.now();
     pairRequests.unshift({ reqId: `r${now}`, deviceLabel, checkCode, createdAt: now, expiresAt: now + 10 * MIN });
     emitPair();
+  },
+  /** A check found this version (null: up to date). */
+  setUpdate(version: string | null = "0.1.9") {
+    update = version === null ? null : { version, notes: null };
+    updateListeners.forEach((cb) => cb());
   },
   showPanel(view: PanelView = "list") {
     listeners.shown.forEach((cb) => cb(view));

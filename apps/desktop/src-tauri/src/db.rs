@@ -164,6 +164,13 @@ pub struct Settings {
     /// Sync images too (Drive only; off by default).
     #[serde(default)]
     pub sync_images: bool,
+    /// Look for a new version about once a day (on by default).
+    #[serde(default = "default_true")]
+    pub check_updates: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for Settings {
@@ -182,6 +189,7 @@ impl Default for Settings {
             restore_clipboard: false,
             excluded_apps: Vec::new(),
             sync_images: false,
+            check_updates: true,
         }
     }
 }
@@ -702,6 +710,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "restore_clipboard" => s.restore_clipboard = v == "1",
             "excluded_apps" => s.excluded_apps = serde_json::from_str(&v).unwrap_or_default(),
             "sync_images" => s.sync_images = v == "1",
+            "check_updates" => s.check_updates = v == "1",
             _ => {}
         }
     }
@@ -723,6 +732,7 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
         ("ax_hint_dismissed", flag(s.ax_hint_dismissed)),
         ("restore_clipboard", flag(s.restore_clipboard)),
         ("sync_images", flag(s.sync_images)),
+        ("check_updates", flag(s.check_updates)),
         (
             "excluded_apps",
             serde_json::to_string(&s.excluded_apps).unwrap_or_else(|_| "[]".into()),
@@ -915,6 +925,7 @@ mod tests {
                 },
             ],
             sync_images: true,
+            check_updates: false,
         };
         save_settings(&c, &s).unwrap();
         assert_eq!(load_settings(&c).unwrap(), s);
@@ -925,6 +936,18 @@ mod tests {
         )
         .unwrap();
         assert!(load_settings(&c).unwrap().excluded_apps.is_empty());
+        // A database from before the setting: on.
+        c.execute("DELETE FROM settings WHERE key = 'check_updates'", [])
+            .unwrap();
+        assert!(load_settings(&c).unwrap().check_updates);
+        // So is JSON from a frontend that does not know it.
+        let mut json = serde_json::to_value(&s).unwrap();
+        json.as_object_mut().unwrap().remove("checkUpdates");
+        assert!(
+            serde_json::from_value::<Settings>(json)
+                .unwrap()
+                .check_updates
+        );
     }
 
     fn kinds(entries: &[Entry]) -> Vec<String> {

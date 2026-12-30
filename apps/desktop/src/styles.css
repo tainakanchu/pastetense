@@ -176,6 +176,7 @@ html:not(.hx) #root {
 .search input::placeholder { color: var(--text-3); }
 
 .icon-button {
+  position: relative;
   display: grid;
   place-items: center;
   width: 30px;
@@ -188,6 +189,16 @@ html:not(.hx) #root {
   cursor: default;
 }
 .icon-button:hover { background: var(--kbd-bg); color: var(--text-2); }
+/* A newer version is waiting in Settings. */
+.update-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent);
+}
 
 .banner {
   flex: none;

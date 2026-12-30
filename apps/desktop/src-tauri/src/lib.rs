@@ -13,6 +13,7 @@ mod settings;
 mod state;
 mod sync;
 mod tray;
+mod update;
 mod watcher;
 
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
@@ -106,6 +107,7 @@ pub fn run() {
             }
             tray::create(handle, settings.paused)?;
             watcher::spawn(handle.clone());
+            update::spawn(handle);
             let on_lock = handle.clone();
             platform::watch_lock_and_sleep(std::sync::Arc::new(move || clear_held(&on_lock)));
             Ok(())
@@ -154,6 +156,7 @@ pub fn run() {
             commands::accessibility_trusted,
             commands::request_accessibility,
             commands::check_update,
+            commands::available_update,
             commands::install_update,
             commands::recent_source_apps,
             commands::sync_status,
