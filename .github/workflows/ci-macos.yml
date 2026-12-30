@@ -1,0 +1,83 @@
+name: CI (macOS)
+
+# macOS runners are often busy, so this runs only when it can tell something the
+# other systems cannot: for a PR when it changes the code that only macOS
+# compiles, on main when anything native changed. The Release workflow builds
+# for macOS as well. "Run workflow" checks any branch.
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/desktop/src-tauri/**
+      - apps/desktop/assets/icon/**
+      - apps/desktop/scripts/**
+      - .github/workflows/ci-macos.yml
+  pull_request:
+    paths:
+      - apps/desktop/src-tauri/src/platform/macos.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch (no release tags)
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: apps/desktop/src-tauri -> target
+
+      - run: pnpm install --frozen-lockfile
+      # generate_context! needs the built frontend (../dist) at compile time.
+      - run: pnpm build
+      - name: cargo clippy
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: cargo test
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked
+
+      # Liquid Glass app icon: compile the Icon Composer bundle with actool and
+      # keep the output for inspection. Trial step — does not fail CI yet.
+      - name: Compile Liquid Glass icon (actool)
+        id: icon
+        continue-on-error: true
+        run: |
+          out="$RUNNER_TEMP/icon-out"
+          mkdir -p "$out"
+          xcodebuild -version
+          xcrun actool apps/desktop/assets/icon/pastetense.icon \
+            --compile "$out" \
+            --app-icon pastetense \
+            --platform macosx \
+            --target-device mac \
+            --minimum-deployment-target 26.0 \
+            --output-partial-info-plist "$out/partial.plist" \
+            --output-format human-readable-text \
+            --notices --warnings --errors
+          ls -la "$out"
+          cat "$out/partial.plist" || true
+      - name: Upload compiled icon
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: liquid-glass-icon
+          path: ${{ runner.temp }}/icon-out
+          if-no-files-found: warn
