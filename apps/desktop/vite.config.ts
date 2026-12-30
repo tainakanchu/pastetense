@@ -1,11 +1,28 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
+import { licensesModule } from "./scripts/licenses.ts";
 
 const host = process.env.TAURI_DEV_HOST;
 
+/** `virtual:licenses`: collected only when something loads it (the licences view). */
+function licenses(): Plugin {
+  const id = "virtual:licenses";
+  return {
+    name: "pastetense:licenses",
+    resolveId: (source) => (source === id ? `\0${id}` : undefined),
+    load(source) {
+      if (source !== `\0${id}`) return;
+      return licensesModule({
+        appBuild: !!process.env.TAURI_ENV_PLATFORM,
+        warn: (message) => this.warn(message),
+      });
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), licenses()],
   clearScreen: false,
   server: {
     port: 1420,
@@ -22,6 +39,6 @@ export default defineConfig({
   },
   test: {
     environment: "node",
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "scripts/**/*.test.ts"],
   },
 });

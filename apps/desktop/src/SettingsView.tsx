@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { api, events, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
 import { isMac, isWindows } from "./lib/format";
 import { HotkeyField } from "./HotkeyField";
 import { ExcludedAppsSection } from "./ExcludedAppsSection";
 import { SyncSection } from "./SyncSection";
+import { LicensesView } from "./LicensesView";
 
 const HOLD_CHOICES: { secs: number; label: string }[] = [
   { secs: 30, label: "30秒" },
@@ -41,13 +42,40 @@ export function SettingsView({ onBack, onCleared }: Props) {
     });
   }, []);
 
+  // The licences view covers the settings, which stay mounted (hidden) behind it.
+  const [licenses, setLicenses] = useState(false);
+  const licensesButtonRef = useRef<HTMLButtonElement>(null);
+  /** Runs when the settings are visible again: hidden, they cannot scroll or take focus. */
+  const afterLicenses = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => {
+    if (licenses) return;
+    afterLicenses.current?.();
+    afterLicenses.current = null;
+  }, [licenses]);
+  const openLicenses = () => {
+    const top = bodyRef.current?.scrollTop ?? 0;
+    afterLicenses.current = () => {
+      bodyRef.current?.scrollTo({ top });
+      licensesButtonRef.current?.focus({ preventScroll: true });
+    };
+    setLicenses(true);
+  };
+
   useEffect(() => {
     const load = () => void api.availableUpdate().then(setUpdate).catch(() => undefined);
     load();
     const unsubs = [
       events.onUpdateChanged(load),
       // Reopened while still on this view (tray): start at the top, where a known update is.
-      events.onPanelShown(() => bodyRef.current?.scrollTo({ top: 0 })),
+      events.onPanelShown(() => {
+        const toTop = () => {
+          bodyRef.current?.scrollTo({ top: 0 });
+          titleRef.current?.focus({ preventScroll: true });
+        };
+        toTop();
+        afterLicenses.current = toTop;
+        setLicenses(false);
+      }),
     ];
     return () => unsubs.forEach((p) => void p.then((un) => un()));
   }, []);
@@ -133,7 +161,8 @@ export function SettingsView({ onBack, onCleared }: Props) {
   );
 
   return (
-    <div className="panel settings">
+    <div className={licenses ? "panel settings licenses-open" : "panel settings"}>
+      {licenses && <LicensesView version={version} onBack={() => setLicenses(false)} />}
       <div className="settings-header">
         <button className="back" onClick={onBack} aria-label="履歴に戻る">
           <ChevronLeftIcon />
@@ -355,6 +384,21 @@ export function SettingsView({ onBack, onCleared }: Props) {
                   }
                 >
                   {confirmClear ? "もう一度押して消去" : "消去…"}
+                </button>
+              </span>
+            </div>
+            <div className="field">
+              <span>
+                オープンソースライセンス
+                <span className="field-hint">このアプリに含まれるソフトウェア</span>
+              </span>
+              <span className="field-control">
+                <button
+                  ref={licensesButtonRef}
+                  className="button"
+                  onClick={openLicenses}
+                >
+                  表示
                 </button>
               </span>
             </div>
