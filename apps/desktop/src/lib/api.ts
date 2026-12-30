@@ -57,6 +57,14 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  * Everything held is dropped when it expires, when the setting is turned off,
  * on "clear history", screen lock, sleep and quit — each time "history-changed"
  * fires so the panel drops the plug.
+ *
+ * ── Updates (setting `checkUpdates`, default on) ────────────────────────────
+ * Rust looks for a newer version about a minute after the start and then once
+ * a day (not in debug builds); `check_update` asks right away. What the last
+ * successful check found is kept in memory (`available_update`, no network;
+ * the tray shows it too). Event "update-changed" fires when that version
+ * changes, also to none. Nothing is downloaded or installed until
+ * `install_update`.
  */
 
 /** A history entry. `preview` is cut on the Rust side to keep IPC payloads small. */
@@ -144,6 +152,8 @@ export interface Settings {
    * goes up as an encrypted blob (≤ 10 MB; larger images stay local).
    */
   syncImages: boolean;
+  /** Look for a new version about once a day (default true). */
+  checkUpdates: boolean;
 }
 
 /** Google Drive (app-private folder) is the default; the relay adds instant sync. */
@@ -261,6 +271,8 @@ export interface Backend {
   requestAccessibility(): Promise<boolean>;
   appVersion(): Promise<string>;
   checkUpdate(): Promise<UpdateInfo | null>;
+  /** The newer version the last check found, without asking again; null if none. */
+  availableUpdate(): Promise<UpdateInfo | null>;
   installUpdate(): Promise<void>;
   /** Fired by Rust when history changed (new capture, settings prune, etc.). */
   onHistoryChanged(cb: () => void): Promise<UnlistenFn>;
@@ -272,6 +284,8 @@ export interface Backend {
   onHoleAdded(cb: (hole: Hole) => void): Promise<UnlistenFn>;
   /** Fired by Rust when device-linking state changed (refetch `syncStatus`). */
   onSyncPairChanged(cb: () => void): Promise<UnlistenFn>;
+  /** Fired by Rust when `availableUpdate` changed. */
+  onUpdateChanged(cb: () => void): Promise<UnlistenFn>;
   /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
   suspendHotkey(suspend: boolean): Promise<void>;
   /** Apps seen copying since launch, most recent first (memory only, max 15). */
@@ -331,12 +345,14 @@ const tauriBackend: Backend = {
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
   appVersion: () => invoke<string>("app_version"),
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
+  availableUpdate: () => invoke<UpdateInfo | null>("available_update"),
   installUpdate: () => invoke<void>("install_update"),
   onHistoryChanged: (cb) => listen("history-changed", () => cb()),
   onPanelShown: (cb) => listen<PanelView>("panel-shown", (e) => cb(e.payload)),
   onPanelHidden: (cb) => listen("panel-hidden", () => cb()),
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
   onSyncPairChanged: (cb) => listen("sync-pair-changed", () => cb()),
+  onUpdateChanged: (cb) => listen("update-changed", () => cb()),
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   recentSourceApps: () => invoke<SourceApp[]>("recent_source_apps"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
@@ -386,6 +402,7 @@ export const api = {
   requestAccessibility: () => backend().then((b) => b.requestAccessibility()),
   appVersion: () => backend().then((b) => b.appVersion()),
   checkUpdate: () => backend().then((b) => b.checkUpdate()),
+  availableUpdate: () => backend().then((b) => b.availableUpdate()),
   installUpdate: () => backend().then((b) => b.installUpdate()),
   suspendHotkey: (suspend: boolean) => backend().then((b) => b.suspendHotkey(suspend)),
   recentSourceApps: () => backend().then((b) => b.recentSourceApps()),
@@ -413,4 +430,5 @@ export const events = {
   onPanelHidden: (cb: () => void) => backend().then((b) => b.onPanelHidden(cb)),
   onHoleAdded: (cb: (hole: Hole) => void) => backend().then((b) => b.onHoleAdded(cb)),
   onSyncPairChanged: (cb: () => void) => backend().then((b) => b.onSyncPairChanged(cb)),
+  onUpdateChanged: (cb: () => void) => backend().then((b) => b.onUpdateChanged(cb)),
 };

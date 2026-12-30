@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { api, type Settings, type UpdateInfo } from "./lib/api";
+import { api, events, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
-import { isMac } from "./lib/format";
+import { isMac, isWindows } from "./lib/format";
 import { HotkeyField } from "./HotkeyField";
 import { ExcludedAppsSection } from "./ExcludedAppsSection";
 import { SyncSection } from "./SyncSection";
@@ -23,6 +23,9 @@ export function SettingsView({ onBack, onCleared }: Props) {
   const [hotkeyHint, setHotkeyHint] = useState<{ text: string; error: boolean } | null>(null);
   const [message, setMessage] = useState<string | null>(null);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  /** Shown in the update field itself: the bottom message is off screen from there. */
+  const [installError, setInstallError] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const [version, setVersion] = useState<string | null>(null);
   useEffect(() => {
     void api.appVersion().then(setVersion).catch(() => undefined);
@@ -36,6 +39,17 @@ export function SettingsView({ onBack, onCleared }: Props) {
     void api.getSettings().then((s) => {
       setSettings(s);
     });
+  }, []);
+
+  useEffect(() => {
+    const load = () => void api.availableUpdate().then(setUpdate).catch(() => undefined);
+    load();
+    const unsubs = [
+      events.onUpdateChanged(load),
+      // Reopened while still on this view (tray): start at the top, where a known update is.
+      events.onPanelShown(() => bodyRef.current?.scrollTo({ top: 0 })),
+    ];
+    return () => unsubs.forEach((p) => void p.then((un) => un()));
   }, []);
 
   const loaded = settings !== null;
@@ -66,6 +80,58 @@ export function SettingsView({ onBack, onCleared }: Props) {
     }
   };
 
+  const updateField = (
+    <div className="field">
+      <span>
+        アップデート
+        {update ? (
+          <span className="field-hint">
+            {version ? `v${version} → ` : ""}v{update.version} が利用可能です
+          </span>
+        ) : (
+          version && <span className="field-hint">現在 v{version}</span>
+        )}
+        {update && installError && (
+          <span className="field-hint error" role="alert">
+            {installError}
+          </span>
+        )}
+      </span>
+      <span className="field-control">
+        {update ? (
+          <button
+            className="button primary"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                setInstallError(null);
+                await api.installUpdate().catch((e) => setInstallError(String(e)));
+              })
+            }
+          >
+            インストールして再起動
+          </button>
+        ) : (
+          <button
+            className="button"
+            disabled={busy}
+            onClick={() =>
+              void run(async () => {
+                const info = await api.checkUpdate();
+                setUpdate(info);
+                setMessage(info ? `v${info.version} が利用可能です` : "最新版です");
+                // The field moves to the top: follow it.
+                if (info) bodyRef.current?.scrollTo({ top: 0 });
+              })
+            }
+          >
+            確認する
+          </button>
+        )}
+      </span>
+    </div>
+  );
+
   return (
     <div className="panel settings">
       <div className="settings-header">
@@ -82,7 +148,12 @@ export function SettingsView({ onBack, onCleared }: Props) {
       {!settings ? (
         <div className="settings-body settings-loading">読み込み中…</div>
       ) : (
-        <div className="settings-body">
+        <div className="settings-body" ref={bodyRef}>
+          {update && (
+            <section className="group" aria-label="アップデート">
+              {updateField}
+            </section>
+          )}
           <section className="group" aria-label="基本">
             <div className="field">
               <span>
@@ -123,7 +194,10 @@ export function SettingsView({ onBack, onCleared }: Props) {
 
           <section className="group" aria-label="動作">
             <label className="field toggle">
-              <span>ログイン時に起動</span>
+              <span>
+                ログイン時に起動
+                {isWindows && <span className="field-hint">スタートアップに登録します</span>}
+              </span>
               <input
                 type="checkbox"
                 role="switch"
@@ -243,39 +317,20 @@ export function SettingsView({ onBack, onCleared }: Props) {
                 </span>
               </div>
             )}
-            <div className="field">
+            {!update && updateField}
+            <label className="field toggle">
               <span>
-                アップデート
-                {update ? (
-                  <span className="field-hint">
-                    {version ? `v${version} → ` : ""}v{update.version} が利用可能です
-                  </span>
-                ) : (
-                  version && <span className="field-hint">現在 v{version}</span>
-                )}
+                アップデートを自動で確認する
+                <span className="field-hint">起動後と1日1回、GitHub に確認します</span>
               </span>
-              <span className="field-control">
-                {update ? (
-                  <button className="button primary" disabled={busy} onClick={() => void run(() => api.installUpdate())}>
-                    インストールして再起動
-                  </button>
-                ) : (
-                  <button
-                    className="button"
-                    disabled={busy}
-                    onClick={() =>
-                      void run(async () => {
-                        const info = await api.checkUpdate();
-                        setUpdate(info);
-                        setMessage(info ? `v${info.version} が利用可能です` : "最新版です");
-                      })
-                    }
-                  >
-                    確認する
-                  </button>
-                )}
-              </span>
-            </div>
+              <input
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={settings.checkUpdates}
+                onChange={(e) => void save({ ...settings, checkUpdates: e.target.checked })}
+              />
+            </label>
             <div className="field">
               <span>
                 履歴を消去

@@ -10,8 +10,9 @@ use crate::db::{self, Entry, Payload, Settings};
 use crate::formats::Formats;
 use crate::platform::Snapshotted;
 use crate::restore::{self, Written};
-use crate::state::AppState;
+use crate::state::{lock, AppState};
 use crate::sync::{self, store as sync_store, SyncStatus};
+use crate::update::{self, UpdateInfo};
 use crate::watcher::{now_ms, HISTORY_CHANGED};
 use crate::{panel, platform, settings};
 
@@ -93,12 +94,6 @@ pub(crate) fn write_text_entry(
 pub struct PasteResult {
     pasted: bool,
     message: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct UpdateInfo {
-    version: String,
-    notes: Option<String>,
 }
 
 /// The running app's version (from tauri.conf.json / package.json).
@@ -686,11 +681,13 @@ pub fn request_accessibility(app: AppHandle) -> bool {
 
 #[tauri::command]
 pub async fn check_update(app: AppHandle) -> CmdResult<Option<UpdateInfo>> {
-    let update = app.updater().map_err(err)?.check().await.map_err(err)?;
-    Ok(update.map(|u| UpdateInfo {
-        version: u.version,
-        notes: u.body,
-    }))
+    update::look(&app).await
+}
+
+/// What the last check found; no network access.
+#[tauri::command]
+pub fn available_update(state: State<'_, AppState>) -> Option<UpdateInfo> {
+    lock(&state.update).found().cloned()
 }
 
 #[tauri::command]

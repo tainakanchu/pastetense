@@ -2,7 +2,7 @@
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Wry};
 
 use crate::state::{lock, AppState};
 use crate::{panel, settings};
@@ -26,7 +26,12 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
 
     *lock(&app.state::<AppState>().pause_menu_item) = Some(pause);
     let pair = MenuItem::with_id(app, "pair", "参加リクエスト", true, None::<&str>)?;
-    *lock(&app.state::<AppState>().pair_menu) = Some((menu.clone(), pair, false));
+    let update = MenuItem::with_id(app, "update", "アップデート", true, None::<&str>)?;
+    *lock(&app.state::<AppState>().tray_menu) = Some(TrayMenu {
+        menu: menu.clone(),
+        pair: OptionalItem::new(pair),
+        update: OptionalItem::new(update),
+    });
 
     let mut builder = TrayIconBuilder::with_id("main")
         .tooltip(&version)
@@ -35,7 +40,7 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" | "pair" => panel::show(app, "list"),
             "pause" => settings::toggle_paused(app),
-            "settings" => panel::show(app, "settings"),
+            "settings" | "update" => panel::show(app, "settings"),
             "quit" => app.exit(0),
             _ => {}
         });
@@ -56,34 +61,93 @@ pub fn create(app: &AppHandle, paused: bool) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Show "参加リクエスト（n）" at the top of the tray menu while other devices
-/// ask to join (opens the panel, whose banner asks the user); hide it at 0.
-pub fn set_pair_requests(app: &AppHandle) {
-    let Some(state) = app.try_state::<AppState>() else {
-        return;
-    };
-    let n = state.sync.pair_pending_count();
-    let mut slot = lock(&state.pair_menu);
-    let Some((menu, item, shown)) = slot.as_mut() else {
-        return;
-    };
-    let res = if n > 0 {
-        let text = item.set_text(format!("参加リクエスト（{n}）"));
-        if *shown {
-            text
-        } else {
-            *shown = true;
-            text.and_then(|_| menu.insert(&*item, 2))
+/// Index of the first optional item: below the version line and its separator.
+const TOP: usize = 2;
+
+pub struct TrayMenu {
+    menu: Menu<Wry>,
+    pair: OptionalItem,
+    update: OptionalItem,
+}
+
+/// A menu item that is only in the menu while it has something to say.
+struct OptionalItem {
+    item: MenuItem<Wry>,
+    shown: bool,
+}
+
+impl OptionalItem {
+    fn new(item: MenuItem<Wry>) -> Self {
+        Self { item, shown: false }
+    }
+
+    /// `Some`: show it with that text (inserted at `position`); `None`: remove it.
+    fn set(
+        &mut self,
+        menu: &Menu<Wry>,
+        position: usize,
+        text: Option<String>,
+    ) -> tauri::Result<()> {
+        match text {
+            Some(text) => {
+                self.item.set_text(text)?;
+                if !self.shown {
+                    menu.insert(&self.item, position)?;
+                    self.shown = true;
+                }
+            }
+            None if self.shown => {
+                menu.remove(&self.item)?;
+                self.shown = false;
+            }
+            None => {}
         }
-    } else if *shown {
-        *shown = false;
-        menu.remove(&*item)
-    } else {
         Ok(())
-    };
+    }
+}
+
+/// Changes the tray menu on the main thread. Menu calls from other threads wait
+/// for it, so holding the lock there could deadlock with a caller on it.
+fn with_menu(
+    app: &AppHandle,
+    f: impl FnOnce(&AppState, &mut TrayMenu) -> tauri::Result<()> + Send + 'static,
+) {
+    let handle = app.clone();
+    let res = app.run_on_main_thread(move || {
+        let Some(state) = handle.try_state::<AppState>() else {
+            return;
+        };
+        if let Some(tray) = lock(&state.tray_menu).as_mut() {
+            if let Err(e) = f(&state, tray) {
+                eprintln!("pastetense: tray: {e}");
+            }
+        };
+    });
     if let Err(e) = res {
         eprintln!("pastetense: tray: {e}");
     }
+}
+
+/// Show "参加リクエスト（n）" at the top of the tray menu while other devices
+/// ask to join (opens the panel, whose banner asks the user); hide it at 0.
+pub fn set_pair_requests(app: &AppHandle) {
+    with_menu(app, |state, tray| {
+        let n = state.sync.pair_pending_count();
+        let text = (n > 0).then(|| format!("参加リクエスト（{n}）"));
+        tray.pair.set(&tray.menu, TOP, text)
+    });
+}
+
+/// Show "アップデート（vX）…" while a newer version is known (opens Settings).
+pub fn set_update(app: &AppHandle) {
+    with_menu(app, |state, tray| {
+        let text = lock(&state.update)
+            .found()
+            .map(|u| format!("アップデート（v{}）…", u.version));
+        // Below the join requests, which run out.
+        let position = TOP + usize::from(tray.pair.shown);
+        tray.update.set(&tray.menu, position, text)
+    });
 }
 
 #[cfg(target_os = "macos")]

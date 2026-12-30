@@ -12,6 +12,8 @@
  *                      settings-pair-request (another device asks to join; Settings rows)
  *   ?scenario=pair-request  the same request as the panel's top banner
  *   &approve=ms / &expire=ms  "他の端末から参加" here is approved / runs out after that long
+ *   ?scenario=update  a newer version is known (dot on the gear); `settings-update`: in Settings.
+ *                    window.__pastetenseMock.setUpdate(version | null) simulates a check
  *   ?scenario=excluded  one hole from an excluded app near the top
  *   ?scenario=flood  punches a concealed hole shortly after load (core flood)
  *   ?scenario=plug   secret hold on, one plugged hole (1:12 left); window.__pastetenseMock
