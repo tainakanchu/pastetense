@@ -1,4 +1,4 @@
-//! Applying settings: persist, re-register the hotkey, autostart, pause, prune.
+//! Applying settings: persist, re-register the hotkey, autostart, prune.
 
 use std::sync::atomic::Ordering;
 
@@ -9,7 +9,8 @@ use tauri_plugin_global_shortcut::GlobalShortcutExt;
 use crate::apps;
 use crate::db::{self, Settings};
 use crate::hold::{self, SecretHold};
-use crate::state::{lock, AppState};
+use crate::pause::Pause;
+use crate::state::AppState;
 use crate::sync::SyncConfig;
 use crate::watcher::HISTORY_CHANGED;
 
@@ -33,12 +34,10 @@ pub fn register_hotkey(
     Ok(())
 }
 
-pub fn pause_label(paused: bool) -> &'static str {
-    if paused {
-        "記録を再開"
-    } else {
-        "記録を一時停止"
-    }
+/// Pausing is not a setting to save (see `pause`): the settings screen sends the
+/// whole object, which may predate a pause made in the tray.
+pub fn keep_pause(settings: &mut Settings, current: Pause) {
+    (settings.paused, settings.paused_until) = current.stored();
 }
 
 pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
@@ -73,10 +72,7 @@ pub fn apply(app: &AppHandle, mut next: Settings) -> Result<Settings, String> {
         }
     }
 
-    state.paused.store(next.paused, Ordering::Relaxed);
-    if let Some(item) = lock(&state.pause_menu_item).as_ref() {
-        let _ = item.set_text(pause_label(next.paused));
-    }
+    keep_pause(&mut next, state.pause());
     state.max_items.store(next.max_items, Ordering::Relaxed);
 
     state.secret_hold.store(next.secret_hold, Ordering::Relaxed);
@@ -122,18 +118,6 @@ fn apply_hold(held: &SecretHold, prev: &Settings, next: &Settings) {
     }
 }
 
-/// Toggles capture from the tray menu.
-pub fn toggle_paused(app: &AppHandle) {
-    let state = app.state::<AppState>();
-    let current = db::load_settings(&state.db());
-    if let Ok(mut s) = current {
-        s.paused = !s.paused;
-        if let Err(e) = apply(app, s) {
-            eprintln!("pastetense: {e}");
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +149,26 @@ mod tests {
         };
         apply_hold(&held, &short, &off);
         assert!(held.is_empty());
+    }
+
+    #[test]
+    fn saving_settings_keeps_the_current_pause() {
+        // What the settings screen sends may predate a pause or a resume.
+        let stale = Settings {
+            paused: true,
+            paused_until: Some(5),
+            max_items: 50,
+            ..Settings::default()
+        };
+        for (current, paused, until) in [
+            (Pause::Off, false, None),
+            (Pause::Until(2000), true, Some(2000)),
+            (Pause::UntilResumed, true, None),
+        ] {
+            let mut next = stale.clone();
+            keep_pause(&mut next, current);
+            assert_eq!((next.paused, next.paused_until), (paused, until));
+            assert_eq!(next.max_items, 50);
+        }
     }
 }

@@ -15,6 +15,7 @@ use crate::db::{self, Hole, HoleReason, NewImage, Saved};
 use crate::formats::Formats;
 use crate::hold::{Held, SecretHold};
 use crate::images::{self, ImageStore};
+use crate::pause;
 use crate::platform::{self, Marker, MarkerChanged};
 use crate::state::{lock, AppState};
 use crate::sync;
@@ -55,6 +56,7 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
         last_hash = text.map(|t| db::hash_text(&t));
     }
 
+    let mut pause_minutes = None;
     loop {
         thread::sleep(POLL_INTERVAL);
         let state = app.state::<AppState>();
@@ -65,6 +67,10 @@ fn run(app: AppHandle, gate: Arc<Mutex<HoleGate>>, images: Option<ImageWorker>) 
         }
 
         let mut count = platform::change_count();
+        // A timed pause ends by itself, too. What was copied until now stays unrecorded.
+        if pause::tick(&app, &mut pause_minutes) {
+            last_count = count;
+        }
         let has_counter = count.is_some();
         if has_counter {
             if count == last_count {
@@ -1523,5 +1529,84 @@ mod tests {
             xclip("TARGETS")
         );
         assert_eq!(xclip("UTF8_STRING"), "Bold move");
+    }
+}
+
+/// The watcher at work on the real clipboard.
+#[cfg(all(test, windows))]
+mod clipboard_tests {
+    use super::*;
+    use crate::db::Settings;
+    use crate::images::ImageCipher;
+    use crate::pause::Pause;
+
+    fn copy(text: &str) {
+        for _ in 0..100 {
+            let set = || arboard::Clipboard::new()?.set_text(text);
+            if platform::exclusive(set).is_ok() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("the clipboard stays busy");
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("still waiting: {what}");
+    }
+
+    #[test]
+    #[ignore]
+    fn nothing_copied_during_a_timed_pause_is_recorded() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        let app = app.handle();
+        let dir = tempfile::tempdir().unwrap();
+        let cipher = ImageCipher::new(&crate::atrest::tests::test_key());
+        app.manage(AppState::new(
+            db::open_in_memory().unwrap(),
+            ImageStore::new(dir.path().into(), cipher).unwrap(),
+            &Settings::default(),
+            Arc::new(|| {}),
+        ));
+        let state = app.state::<AppState>();
+        let recorded = || -> Vec<String> {
+            let items = db::list(&state.db(), "", 10).unwrap();
+            items.into_iter().map(|i| i.preview).collect()
+        };
+        let copy_recorded = |text: &str| {
+            copy(text);
+            wait_for(text, || recorded().first().is_some_and(|t| t == text));
+        };
+        spawn(app.clone());
+        thread::sleep(POLL_INTERVAL);
+        copy_recorded("before");
+
+        for after in ["after 1", "after 2", "after 3"] {
+            // The watcher has just finished a round. In its next one, this pause
+            // ends between noticing a copy and looking at it.
+            let end = now_ms() + (POLL_INTERVAL + SETTLE / 2).as_millis() as i64;
+            pause::set(app, Pause::Until(end)).unwrap();
+            while now_ms() < end - 5 {
+                copy("during");
+                thread::sleep(Duration::from_millis(5));
+            }
+            wait_for("the end of the pause", || state.pause() == Pause::Off);
+            copy_recorded(after);
+        }
+        assert_eq!(recorded(), ["after 3", "after 2", "after 1", "before"]);
+        let stored = db::load_settings(&state.db()).unwrap();
+        assert_eq!((stored.paused, stored.paused_until), (false, None));
+
+        // The watcher outlives the test: keep it off the other tests' clipboard.
+        pause::set(app, Pause::UntilResumed).unwrap();
     }
 }

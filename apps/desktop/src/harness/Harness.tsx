@@ -10,6 +10,9 @@
  *                      settings-images (image sync on)
  *                      settings-nosync (not set up yet), settings-legacy (on a passphrase)
  *                      settings-pair-request (another device asks to join; Settings rows)
+ *                      settings-paused (recording paused, 25 minutes left),
+ *                      settings-paused-open (paused until resumed).
+ *                    window.__pastetenseMock.pause(minutes | null) / .resume() as from the tray
  *   ?scenario=pair-request  the same request as the panel's top banner
  *   &approve=ms / &expire=ms  "他の端末から参加" here is approved / runs out after that long
  *   ?scenario=update  a newer version is known (dot on the gear); `settings-update`: in Settings.

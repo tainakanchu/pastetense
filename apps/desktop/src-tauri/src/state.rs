@@ -3,13 +3,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
-use tauri::menu::MenuItem;
-use tauri::Wry;
 
 use crate::apps::AppFilter;
 use crate::db::Settings;
 use crate::hold::{self, SecretHold};
 use crate::images::ImageStore;
+use crate::pause::Pause;
 use crate::platform::Snapshot;
 use crate::restore::{Pending, RestoreGuard, Written};
 use crate::sync::{OnChange, SyncHandle};
@@ -24,13 +23,13 @@ const CONCEALED_SELF_WRITE_WINDOW: Duration = Duration::from_millis(1500);
 
 pub struct AppState {
     db: Arc<Mutex<Connection>>,
-    pub paused: AtomicBool,
+    /// Changed through `pause::set` only.
+    pub pause: Mutex<Pause>,
     pub max_items: AtomicU32,
     /// Hash + time of the last text this app wrote to the clipboard.
     self_write: Mutex<Option<(i64, Instant)>>,
     /// App that had focus before the panel was shown (pid on macOS, HWND on Windows).
     pub prev_app: Mutex<Option<i64>>,
-    pub pause_menu_item: Mutex<Option<MenuItem<Wry>>>,
     /// Tray menu and its optional items (only locked on the main thread).
     pub tray_menu: Mutex<Option<TrayMenu>>,
     pub check_updates: AtomicBool,
@@ -74,11 +73,10 @@ impl AppState {
         Self {
             sync: SyncHandle::new(db.clone(), on_remote_change).with_images(images.clone()),
             db,
-            paused: AtomicBool::new(settings.paused),
+            pause: Mutex::new(Pause::from_stored(settings.paused, settings.paused_until)),
             max_items: AtomicU32::new(settings.max_items),
             self_write: Mutex::new(None),
             prev_app: Mutex::new(None),
-            pause_menu_item: Mutex::new(None),
             tray_menu: Mutex::new(None),
             check_updates: AtomicBool::new(settings.check_updates),
             update: Mutex::default(),
@@ -135,8 +133,12 @@ impl AppState {
             )
     }
 
+    pub fn pause(&self) -> Pause {
+        *lock(&self.pause)
+    }
+
     pub fn is_paused(&self) -> bool {
-        self.paused.load(Ordering::Relaxed)
+        self.pause() != Pause::Off
     }
 
     /// Hold time in ms while secret hold is on, else `None`.

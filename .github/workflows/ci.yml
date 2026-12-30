@@ -73,4 +73,4 @@ jobs:
       - name: cargo test (real clipboard and keyboard)
         if: runner.os == 'Windows'
         working-directory: apps/desktop/src-tauri
-        run: cargo test --locked -- --ignored --test-threads=1 platform::windows panel::tests
+        run: cargo test --locked -- --ignored --test-threads=1 platform::windows panel::tests watcher::clipboard_tests

@@ -888,6 +888,14 @@ kbd.kbd-space { min-width: 22px; }
 }
 .segment:focus-visible { outline-offset: -2px; }
 
+/* Recording pause. One height for both states, so the rows below stay put. */
+.pause-field { flex-direction: column; align-items: stretch; justify-content: center; gap: 8px; min-height: 92px; }
+.pause-field:focus { outline: none; }
+.pause-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.pause-choices { display: flex; }
+.pause-choices .segment { flex: 1 1 auto; height: 26px; color: var(--text); }
+.pause-choices .segment:hover { background: var(--button-bg); }
+
 .field.status-field { justify-content: flex-start; gap: 8px; min-height: 36px; color: var(--text-2); font-size: 12px; }
 .status-line { min-width: 0; overflow-wrap: anywhere; }
 .status-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--switch-off); }

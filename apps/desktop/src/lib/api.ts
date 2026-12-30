@@ -65,6 +65,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
  * the tray shows it too). Event "update-changed" fires when that version
  * changes, also to none. Nothing is downloaded or installed until
  * `install_update`.
+ *
+ * ── Pausing ─────────────────────────────────────────────────────────────────
+ * `pause_recording(minutes)` (1 to 10080; null: until resumed) and
+ * `resume_recording`, also from the tray. A timed pause ends by itself, also
+ * across sleep and restarts. `Settings.paused` / `pausedUntil` only report it:
+ * `set_settings` ignores both. Event "pause-changed" fires on every change.
  */
 
 /** A history entry. `preview` is cut on the Rust side to keep IPC payloads small. */
@@ -123,7 +129,10 @@ export type Entry = Item | Hole;
 export interface Settings {
   hotkey: string;
   maxItems: number;
+  /** Read-only here (`setSettings` ignores it): see `pauseRecording` / `resumeRecording`. */
   paused: boolean;
+  /** Read-only too. Epoch ms when a timed pause ends; null otherwise. */
+  pausedUntil: number | null;
   launchAtLogin: boolean;
   syncMode: SyncMode;
   /** Only used when the relay is part of `syncMode`. */
@@ -265,6 +274,9 @@ export interface Backend {
   clearUnpinned(): Promise<number>;
   getSettings(): Promise<Settings>;
   setSettings(settings: Settings): Promise<Settings>;
+  /** `minutes` null: until resumed. */
+  pauseRecording(minutes: number | null): Promise<void>;
+  resumeRecording(): Promise<void>;
   hidePanel(): Promise<void>;
   accessibilityTrusted(prompt: boolean): Promise<boolean>;
   /** macOS: registers the app for key-event permission, hides the panel and opens Privacy & Security. */
@@ -286,6 +298,8 @@ export interface Backend {
   onSyncPairChanged(cb: () => void): Promise<UnlistenFn>;
   /** Fired by Rust when `availableUpdate` changed. */
   onUpdateChanged(cb: () => void): Promise<UnlistenFn>;
+  /** Fired by Rust when recording was paused or resumed (refetch `getSettings`). */
+  onPauseChanged(cb: () => void): Promise<UnlistenFn>;
   /** Unregister (true) / re-register (false) the global hotkey while one is being recorded. */
   suspendHotkey(suspend: boolean): Promise<void>;
   /** Apps seen copying since launch, most recent first (memory only, max 15). */
@@ -340,6 +354,8 @@ const tauriBackend: Backend = {
   clearUnpinned: () => invoke<number>("clear_unpinned"),
   getSettings: () => invoke<Settings>("get_settings"),
   setSettings: (settings) => invoke<Settings>("set_settings", { settings }),
+  pauseRecording: (minutes) => invoke<void>("pause_recording", { minutes }),
+  resumeRecording: () => invoke<void>("resume_recording"),
   hidePanel: () => invoke<void>("hide_panel"),
   accessibilityTrusted: (prompt) => invoke<boolean>("accessibility_trusted", { prompt }),
   requestAccessibility: () => invoke<boolean>("request_accessibility"),
@@ -353,6 +369,7 @@ const tauriBackend: Backend = {
   onHoleAdded: (cb) => listen<Hole>("hole-added", (e) => cb(e.payload)),
   onSyncPairChanged: (cb) => listen("sync-pair-changed", () => cb()),
   onUpdateChanged: (cb) => listen("update-changed", () => cb()),
+  onPauseChanged: (cb) => listen("pause-changed", () => cb()),
   suspendHotkey: (suspend) => invoke<void>("suspend_hotkey", { suspend }),
   recentSourceApps: () => invoke<SourceApp[]>("recent_source_apps"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
@@ -397,6 +414,8 @@ export const api = {
   clearUnpinned: () => backend().then((b) => b.clearUnpinned()),
   getSettings: () => backend().then((b) => b.getSettings()),
   setSettings: (settings: Settings) => backend().then((b) => b.setSettings(settings)),
+  pauseRecording: (minutes: number | null) => backend().then((b) => b.pauseRecording(minutes)),
+  resumeRecording: () => backend().then((b) => b.resumeRecording()),
   hidePanel: () => backend().then((b) => b.hidePanel()),
   accessibilityTrusted: (prompt: boolean) => backend().then((b) => b.accessibilityTrusted(prompt)),
   requestAccessibility: () => backend().then((b) => b.requestAccessibility()),
@@ -431,4 +450,5 @@ export const events = {
   onHoleAdded: (cb: (hole: Hole) => void) => backend().then((b) => b.onHoleAdded(cb)),
   onSyncPairChanged: (cb: () => void) => backend().then((b) => b.onSyncPairChanged(cb)),
   onUpdateChanged: (cb: () => void) => backend().then((b) => b.onUpdateChanged(cb)),
+  onPauseChanged: (cb: () => void) => backend().then((b) => b.onPauseChanged(cb)),
 };

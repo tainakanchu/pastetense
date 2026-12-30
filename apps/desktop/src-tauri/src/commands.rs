@@ -8,6 +8,7 @@ use tauri_plugin_updater::UpdaterExt;
 
 use crate::db::{self, Entry, Payload, Settings};
 use crate::formats::Formats;
+use crate::pause::{self, Pause};
 use crate::platform::Snapshotted;
 use crate::restore::{self, Written};
 use crate::state::{lock, AppState};
@@ -620,13 +621,26 @@ pub async fn gdrive_wipe(state: State<'_, AppState>) -> CmdResult<usize> {
 
 #[tauri::command]
 pub async fn get_settings(state: State<'_, AppState>) -> CmdResult<Settings> {
-    db::load_settings(&state.db()).map_err(err)
+    let mut s = db::load_settings(&state.db()).map_err(err)?;
+    settings::keep_pause(&mut s, state.pause());
+    Ok(s)
 }
 
 /// Sync command (runs on the main thread): shortcut and autostart APIs prefer it.
 #[tauri::command]
 pub fn set_settings(app: AppHandle, settings: Settings) -> CmdResult<Settings> {
     settings::apply(&app, settings)
+}
+
+/// `minutes`: how long; `None`: until resumed.
+#[tauri::command]
+pub fn pause_recording(app: AppHandle, minutes: Option<u32>) -> CmdResult<()> {
+    pause::set(&app, Pause::starting(minutes, now_ms())?)
+}
+
+#[tauri::command]
+pub fn resume_recording(app: AppHandle) -> CmdResult<()> {
+    pause::set(&app, Pause::Off)
 }
 
 /// While the settings screen records a new shortcut, the current global one is
