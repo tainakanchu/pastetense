@@ -194,6 +194,7 @@ let settings: Settings = {
   hotkey: "CmdOrCtrl+Shift+V",
   maxItems: 1000,
   paused: false,
+  pausedUntil: null,
   launchAtLogin: true,
   syncMode: scenario === "settings-relay" ? "gdrive+relay" : scenario === "settings-nodrive" ? "relay" : "gdrive",
   syncRelayUrl: "wss://pastetense-relay.example.workers.dev",
@@ -311,6 +312,25 @@ let update: UpdateInfo | null =
   scenario === "update" || scenario === "settings-update" ? { version: "0.1.9", notes: null } : null;
 const updateListeners = new Set<Listener<void>>();
 
+const pauseListeners = new Set<Listener<void>>();
+let pauseTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** Like the backend: a timed pause ends by itself. */
+function setPause(paused: boolean, pausedUntil: number | null) {
+  if (pauseTimer) clearTimeout(pauseTimer);
+  pauseTimer = pausedUntil === null ? null : setTimeout(() => setPause(false, null), pausedUntil - Date.now());
+  settings = { ...settings, paused, pausedUntil };
+  pauseListeners.forEach((cb) => cb());
+}
+
+function pause(minutes: number | null) {
+  setPause(true, minutes === null ? null : Date.now() + minutes * MIN);
+}
+
+// `?scenario=settings-paused`: 25 minutes left; `settings-paused-open`: until resumed.
+if (scenario === "settings-paused") pause(25);
+if (scenario === "settings-paused-open") pause(null);
+
 const listeners = {
   history: new Set<Listener<void>>(),
   shown: new Set<Listener<PanelView>>(),
@@ -404,8 +424,18 @@ export const mockBackend: Backend = {
       held.clear();
       emitHistory();
     }
-    settings = { ...next };
+    settings = { ...next, paused: settings.paused, pausedUntil: settings.pausedUntil };
     return delay({ ...settings });
+  },
+  pauseRecording: (minutes) => {
+    if (minutes !== null && !(minutes >= 1 && minutes <= 10_080))
+      return Promise.reject("一時停止の時間は1分から7日までで指定してください");
+    pause(minutes);
+    return delay(undefined);
+  },
+  resumeRecording: () => {
+    setPause(false, null);
+    return delay(undefined);
   },
   hidePanel: () => delay(undefined),
   accessibilityTrusted: (prompt) => {
@@ -429,6 +459,7 @@ export const mockBackend: Backend = {
   onSyncPairChanged: (cb) => on(pairListeners, cb as Listener<void>),
   // A fresh function each time: StrictMode subscribes the same callback twice.
   onUpdateChanged: (cb) => on<void>(updateListeners, () => cb()),
+  onPauseChanged: (cb) => on<void>(pauseListeners, () => cb()),
   suspendHotkey: () => delay(undefined),
   recentSourceApps: () => delay(RECENT_APPS.map((a) => ({ ...a }))),
   syncStatus: () => delay(syncStatus()),
@@ -588,6 +619,12 @@ export const mockControls = {
   setUpdate(version: string | null = "0.1.9") {
     update = version === null ? null : { version, notes: null };
     updateListeners.forEach((cb) => cb());
+  },
+  /** Paused from the tray (null: until resumed; fractions of a minute are fine here). */
+  pause,
+  /** Resumed from the tray. */
+  resume() {
+    setPause(false, null);
   },
   showPanel(view: PanelView = "list") {
     listeners.shown.forEach((cb) => cb(view));

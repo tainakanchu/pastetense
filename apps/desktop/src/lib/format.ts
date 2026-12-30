@@ -23,6 +23,17 @@ export function relativeTime(thenMs: number, nowMs: number = Date.now()): string
   return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
 }
 
+/** When a pause ends, in local time: "15:04", "明日 15:04" or "1月2日 15:04". */
+export function pauseEnd(until: number, now: number): string {
+  const end = new Date(until);
+  const today = new Date(now);
+  const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
+  const time = `${String(end.getHours()).padStart(2, "0")}:${String(end.getMinutes()).padStart(2, "0")}`;
+  if (end.toDateString() === today.toDateString()) return time;
+  if (end.toDateString() === tomorrow.toDateString()) return `明日 ${time}`;
+  return `${end.getMonth() + 1}月${end.getDate()}日 ${time}`;
+}
+
 export const isMac: boolean =
   typeof navigator !== "undefined" && /Mac/i.test(navigator.platform || navigator.userAgent);
 

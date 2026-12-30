@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SyncStatus } from "./api";
-import { fitBox, formatBytes, imageLabel, previewLayout, relativeTime, syncAgo, syncStatusLine, syncStatusTone, thumbWidth, truncatePreview } from "./format";
+import { fitBox, formatBytes, imageLabel, pauseEnd, previewLayout, relativeTime, syncAgo, syncStatusLine, syncStatusTone, thumbWidth, truncatePreview } from "./format";
 
 describe("truncatePreview", () => {
   it("collapses newlines and whitespace into one line", () => {
@@ -28,6 +28,27 @@ describe("relativeTime", () => {
   });
   it("falls back to a date for old items", () => {
     expect(relativeTime(now - 60 * 86_400_000, now)).toMatch(/^\d{4}\/\d{1,2}\/\d{1,2}$/);
+  });
+});
+
+describe("pauseEnd", () => {
+  // Built from local fields, so the machine's time zone does not matter.
+  const at = (month: number, day: number, hour: number, minute: number, year = 2026) =>
+    new Date(year, month - 1, day, hour, minute).getTime();
+  it("shows the time alone today", () => {
+    expect(pauseEnd(at(3, 10, 15, 4), at(3, 10, 13, 4))).toBe("15:04");
+    expect(pauseEnd(at(3, 10, 23, 59), at(3, 10, 0, 0))).toBe("23:59");
+    expect(pauseEnd(at(3, 10, 9, 5), at(3, 10, 8, 35))).toBe("09:05");
+  });
+  it("says tomorrow past midnight, also over a month or a year", () => {
+    expect(pauseEnd(at(3, 11, 0, 0), at(3, 10, 23, 30))).toBe("明日 00:00");
+    expect(pauseEnd(at(3, 11, 15, 4), at(3, 10, 15, 4))).toBe("明日 15:04");
+    expect(pauseEnd(at(4, 1, 1, 0), at(3, 31, 23, 0))).toBe("明日 01:00");
+    expect(pauseEnd(at(1, 1, 0, 15, 2027), at(12, 31, 23, 45))).toBe("明日 00:15");
+  });
+  it("gives the date after that", () => {
+    expect(pauseEnd(at(3, 12, 15, 4), at(3, 10, 15, 4))).toBe("3月12日 15:04");
+    expect(pauseEnd(at(1, 2, 15, 4, 2027), at(12, 31, 15, 4))).toBe("1月2日 15:04");
   });
 });
 

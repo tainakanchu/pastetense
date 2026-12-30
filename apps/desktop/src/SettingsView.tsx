@@ -3,6 +3,7 @@ import { api, events, type Settings, type UpdateInfo } from "./lib/api";
 import { ChevronLeftIcon } from "./icons";
 import { isMac, isWindows } from "./lib/format";
 import { HotkeyField } from "./HotkeyField";
+import { PauseField } from "./PauseField";
 import { ExcludedAppsSection } from "./ExcludedAppsSection";
 import { SyncSection } from "./SyncSection";
 import { LicensesView } from "./LicensesView";
@@ -66,6 +67,13 @@ export function SettingsView({ onBack, onCleared }: Props) {
     load();
     const unsubs = [
       events.onUpdateChanged(load),
+      // Only the pause: the rest may hold what the user is still typing.
+      events.onPauseChanged(
+        () =>
+          void api.getSettings().then(({ paused, pausedUntil }) => {
+            setSettings((s) => s && { ...s, paused, pausedUntil });
+          }),
+      ),
       // Reopened while still on this view (tray): start at the top, where a known update is.
       events.onPanelShown(() => {
         const toTop = () => {
@@ -235,19 +243,7 @@ export function SettingsView({ onBack, onCleared }: Props) {
                 onChange={(e) => void save({ ...settings, launchAtLogin: e.target.checked })}
               />
             </label>
-            <label className="field toggle">
-              <span>
-                記録を一時停止
-                <span className="field-hint">停止中のコピーは何も残しません</span>
-              </span>
-              <input
-                type="checkbox"
-                role="switch"
-                className="switch"
-                checked={settings.paused}
-                onChange={(e) => void save({ ...settings, paused: e.target.checked })}
-              />
-            </label>
+            <PauseField paused={settings.paused} pausedUntil={settings.pausedUntil} onError={setMessage} />
             <label className="field toggle">
               <span>
                 画像も記録する

@@ -142,7 +142,11 @@ pub const MAX_HOLES: u32 = 100;
 pub struct Settings {
     pub hotkey: String,
     pub max_items: u32,
+    /// Read-only for the UI, like `paused_until` (see `pause`).
     pub paused: bool,
+    /// When a timed pause ends (epoch ms).
+    #[serde(default)]
+    pub paused_until: Option<i64>,
     pub launch_at_login: bool,
     pub sync_mode: SyncMode,
     pub sync_relay_url: String,
@@ -179,6 +183,7 @@ impl Default for Settings {
             hotkey: "CmdOrCtrl+Shift+V".into(),
             max_items: 1000,
             paused: false,
+            paused_until: None,
             launch_at_login: false,
             sync_mode: SyncMode::Off,
             sync_relay_url: String::new(),
@@ -698,6 +703,7 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
             "hotkey" => s.hotkey = v,
             "max_items" => s.max_items = v.parse().unwrap_or(s.max_items),
             "paused" => s.paused = v == "1",
+            "paused_until" => s.paused_until = v.parse().ok(),
             "launch_at_login" => s.launch_at_login = v == "1",
             "sync_mode" => s.sync_mode = SyncMode::parse(&v),
             "sync_relay_url" => s.sync_relay_url = v,
@@ -717,12 +723,12 @@ pub fn load_settings(conn: &Connection) -> rusqlite::Result<Settings> {
     Ok(s)
 }
 
+/// Everything but the pause (`save_pause`).
 pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
     let flag = |b: bool| if b { "1" } else { "0" }.to_string();
     let pairs = [
         ("hotkey", s.hotkey.clone()),
         ("max_items", s.max_items.to_string()),
-        ("paused", flag(s.paused)),
         ("launch_at_login", flag(s.launch_at_login)),
         ("sync_mode", s.sync_mode.as_str().to_string()),
         ("sync_relay_url", s.sync_relay_url.clone()),
@@ -745,6 +751,19 @@ pub fn save_settings(conn: &Connection, s: &Settings) -> rusqlite::Result<()> {
     for (k, v) in pairs {
         stmt.execute(params![k, v])?;
     }
+    Ok(())
+}
+
+pub fn save_pause(conn: &Connection, paused: bool, until: Option<i64>) -> rusqlite::Result<()> {
+    // One statement: both or neither.
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES ('paused', ?1), ('paused_until', ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![
+            if paused { "1" } else { "0" },
+            until.map(|ms| ms.to_string()).unwrap_or_default()
+        ],
+    )?;
     Ok(())
 }
 
@@ -905,7 +924,8 @@ mod tests {
         let s = Settings {
             hotkey: "Alt+Space".into(),
             max_items: 50,
-            paused: true,
+            paused: false,
+            paused_until: None,
             launch_at_login: true,
             sync_mode: SyncMode::GdriveRelay,
             sync_relay_url: "wss://r.example".into(),
@@ -948,6 +968,30 @@ mod tests {
                 .unwrap()
                 .check_updates
         );
+    }
+
+    #[test]
+    fn the_pause_is_stored_on_its_own() {
+        let c = open_in_memory().unwrap();
+        let stored = || {
+            let s = load_settings(&c).unwrap();
+            (s.paused, s.paused_until)
+        };
+        // Stored before timed pauses existed.
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES ('paused', '1')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stored(), (true, None));
+        for (paused, until) in [(true, Some(1_700_000_000_000)), (true, None), (false, None)] {
+            save_pause(&c, paused, until).unwrap();
+            assert_eq!(stored(), (paused, until));
+        }
+        // Saving the settings leaves it alone.
+        save_pause(&c, true, Some(7)).unwrap();
+        save_settings(&c, &Settings::default()).unwrap();
+        assert_eq!(stored(), (true, Some(7)));
     }
 
     fn kinds(entries: &[Entry]) -> Vec<String> {

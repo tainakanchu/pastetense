@@ -6,6 +6,7 @@ mod formats;
 mod hold;
 mod images;
 mod panel;
+mod pause;
 mod placement;
 mod platform;
 mod restore;
@@ -105,7 +106,7 @@ pub fn run() {
             if let Err(e) = settings::register_hotkey(handle, &settings.hotkey, None) {
                 eprintln!("pastetense: {e}");
             }
-            tray::create(handle, settings.paused)?;
+            tray::create(handle, handle.state::<AppState>().pause())?;
             watcher::spawn(handle.clone());
             update::spawn(handle);
             let on_lock = handle.clone();
@@ -151,6 +152,8 @@ pub fn run() {
             commands::clear_unpinned,
             commands::get_settings,
             commands::set_settings,
+            commands::pause_recording,
+            commands::resume_recording,
             commands::suspend_hotkey,
             commands::hide_panel,
             commands::accessibility_trusted,
