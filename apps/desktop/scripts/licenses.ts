@@ -4,8 +4,8 @@
  * `node scripts/licenses.ts` prints a summary. Nothing generated is committed.
  */
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, readFileSync, readdirSync, realpathSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -24,6 +24,7 @@ export interface LicenseData {
 }
 
 export interface LicenseFile {
+  /** Path in the package, with "/". */
   name: string;
   text: string;
 }
@@ -125,13 +126,14 @@ export function classifyText(text: string): string | null {
 
 /**
  * For "X OR MIT …" packages that ship the MIT text, leaves out the texts of the
- * other alternatives. Anything unrecognised, and notice files, always stay.
+ * other alternatives. Anything unrecognised, notice files, and those of code
+ * vendored in a subdirectory (which the package's own choice is not about) stay.
  */
 export function selectFiles(license: string, files: LicenseFile[]): LicenseFile[] {
   const ids = orIds(parseSpdx(license));
   if (!ids?.includes("MIT") || !files.some((f) => classifyText(f.text) === "MIT")) return files;
   return files.filter((f) => {
-    if (/notice|copyright|third/i.test(f.name)) return true;
+    if (f.name.includes("/") || /notice|copyright|third/i.test(f.name)) return true;
     const kind = classifyText(f.text);
     return kind === null || kind === "MIT" || !ids.some((id) => id === kind || id.startsWith(`${kind} WITH `));
   });
@@ -296,22 +298,24 @@ async function rustTool(tool: string, args: string[]): Promise<string> {
 
 const readText = (path: string) => readFileSync(path, "utf8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
 
-/** Licence files directly in `dir`, plus `more` (paths relative to it, which must exist). */
-function licenseFiles(dir: string, more: string[] = []): LicenseFile[] {
-  const top = readdirSync(dir)
-    .filter((n) => /^(licen[sc]e|copying|copyright|notice|unlicen[sc]e)/i.test(n) && !/\.(rs|[cm]?[jt]s)$/.test(n))
-    .filter((n) => statSync(join(dir, n)).isFile());
-  const paths = new Set([...top.sort(), ...more].map((n) => resolve(dir, n)));
-  return [...paths].map((path) => ({ name: path.slice(dir.length + 1), text: readText(path) }));
+/** Not built into the app. */
+const SKIPPED = /^(tests?|testdata|bench(es)?|examples?|fuzz|node_modules|target|\..*)$/i;
+const LICENSE_FILE = /^(licen[sc]e|copying|copyright|notice|unlicen[sc]e|third.?party)/i;
+
+/** Licence files anywhere in `dir` (packages vendor code, too), plus `more` (paths relative to it). */
+export function licenseFiles(dir: string, more: string[] = []): LicenseFile[] {
+  const found = readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((f) => f.isFile() && LICENSE_FILE.test(f.name) && !/\.(rs|[cm]?[jt]sx?|map)$/.test(f.name))
+    .map((f) => relative(dir, join(f.parentPath, f.name)))
+    .filter((path) => !dirname(path).split(sep).some((part) => part !== "." && SKIPPED.test(part)));
+  const depth = (path: string) => path.split(sep).length;
+  const paths = [...new Set([...found, ...more.map((m) => relative(dir, resolve(dir, m)))])];
+  return paths
+    .sort((x, y) => depth(x) - depth(y) || x.localeCompare(y, "en"))
+    .map((path) => ({ name: path.split(sep).join("/"), text: readText(join(dir, path)) }));
 }
 
-/** Code that ring vendors under its own licences, below the crate's top level. */
-const NESTED: Record<string, string[]> = {
-  ring: ["third_party/fiat/LICENSE", "src/polyfill/once_cell/LICENSE-MIT"],
-};
-
 function crateSource(p: CargoPackage): SourcePackage {
-  const more = [...(p.license_file ? [p.license_file] : []), ...(NESTED[p.name] ?? [])];
   return {
     name: p.name,
     version: p.version,
@@ -319,7 +323,7 @@ function crateSource(p: CargoPackage): SourcePackage {
     url: p.repository || p.homepage || `https://crates.io/crates/${p.name}`,
     repository: p.repository,
     authors: p.authors,
-    files: licenseFiles(dirname(p.manifest_path), more),
+    files: licenseFiles(dirname(p.manifest_path), p.license_file ? [p.license_file] : []),
   };
 }
 
@@ -339,9 +343,24 @@ async function cargoCrates(): Promise<{ crates: SourcePackage[]; extras: SourceP
 
 // ── Code that no crate's licence covers ────────────────────────────────────
 
-function component(name: string, version: string, license: string, url: string, text: string): SourcePackage {
-  return { name, version, license, url, repository: null, authors: [], files: [{ name: "LICENSE", text }] };
+function component(name: string, version: string, license: string, url: string, ...texts: string[]): SourcePackage {
+  const files = texts.map((text) => ({ name: "LICENSE", text }));
+  return { name, version, license, url, repository: null, authors: [], files };
 }
+
+const keptText = (name: string) => readText(join(desktopDir, "scripts", "license-texts", name));
+
+/**
+ * std and the crates inside it that are not in the app's own list, all under
+ * the same terms (see the .rlib files in rustc's sysroot).
+ */
+const STD_HOLDERS = [
+  "The Rust Project Contributors",
+  "2016-2018 The gimli Developers (addr2line)",
+  "2015 The Rust Project Developers (gimli)",
+  "2015 The Gimli Developers (object)",
+  "2014 Alex Crichton (rustc-demangle)",
+].join("\nCopyright (c) ");
 
 function nativeComponents(linked: CargoPackage[], all: CargoPackage[], rustc: string): SourcePackage[] {
   const isLinked = (name: string) => linked.some((p) => p.name === name);
@@ -357,7 +376,9 @@ function nativeComponents(linked: CargoPackage[], all: CargoPackage[], rustc: st
       rustc,
       "MIT OR Apache-2.0",
       "https://github.com/rust-lang/rust",
-      mitText("The Rust Project Contributors"),
+      mitText(STD_HOLDERS),
+      // Also in every binary; LICENSE.txt of compiler_builtins 0.1.160.
+      keptText("compiler-builtins.txt"),
     ),
   ];
   if (isLinked("libsqlite3-sys")) {
@@ -405,7 +426,7 @@ function nativeComponents(linked: CargoPackage[], all: CargoPackage[], rustc: st
         "",
         "BSD-3-Clause",
         "https://www.nuget.org/packages/Microsoft.Web.WebView2",
-        readText(join(desktopDir, "scripts", "license-texts", "webview2-loader.txt")),
+        keptText("webview2-loader.txt"),
       ),
     );
   }

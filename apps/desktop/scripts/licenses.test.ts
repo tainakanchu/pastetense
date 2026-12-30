@@ -1,8 +1,12 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   CargoMissingError,
   assemble,
   classifyText,
+  licenseFiles,
   licensesModule,
   mitText,
   normalDependencies,
@@ -57,6 +61,31 @@ describe("selectFiles", () => {
     expect(names("MIT OR Apache-2.0", [...files, file("LICENSE-LIBM", bsd)])).toContain("LICENSE-LIBM");
     expect(names("MIT OR Apache-2.0", [...files, file("LICENSE", `${APACHE}\n${bsd}`)])).toContain("LICENSE");
     expect(classifyText(`${APACHE}\n${bsd}`)).toBeNull();
+  });
+});
+
+describe("code vendored inside a package", () => {
+  it("is found in subdirectories, but not in tests", () => {
+    const dir = mkdtempSync(join(tmpdir(), "licenses-"));
+    try {
+      for (const path of ["LICENSE-MIT", "src/spin/LICENSE", "src/license.rs", "tests/COPYRIGHT", "docs/terms.txt"]) {
+        mkdirSync(dirname(join(dir, path)), { recursive: true });
+        writeFileSync(join(dir, path), path);
+      }
+      expect(licenseFiles(dir).map((f) => f.name)).toEqual(["LICENSE-MIT", "src/spin/LICENSE"]);
+      expect(licenseFiles(dir, ["docs/terms.txt", "LICENSE-MIT"]).map((f) => f.name)).toEqual([
+        "LICENSE-MIT",
+        "docs/terms.txt",
+        "src/spin/LICENSE",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true });
+    }
+  });
+
+  it("keeps its licence whatever the package itself offers", () => {
+    const files = [file("LICENSE-MIT", MIT), file("LICENSE-APACHE", APACHE), file("src/vendored/LICENSE", APACHE)];
+    expect(selectFiles("MIT OR Apache-2.0", files).map((f) => f.name)).toEqual(["LICENSE-MIT", "src/vendored/LICENSE"]);
   });
 });
 
